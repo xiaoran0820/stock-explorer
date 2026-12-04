@@ -246,7 +246,7 @@ class PicksRouteTests(unittest.TestCase):
         return tencent_response(params["param"].split(",")[0], WAVY), None
 
     def test_hot_topics(self):
-        snapshot = {"topics": [{"name": "固态电池", "code": "BK1173", "change_pct": 2.5, "kind": "board"}]}
+        snapshot = {"topics": [{"name": "固态电池", "code": "gn_gtdc", "change_pct": 2.5, "kind": "board"}]}
         members = [{"code": "300750", "name": "宁德时代", "price": 300.0, "change_pct": 1.0, "market_cap": 1e12}]
         with patch.object(market, "get_hot_news", return_value=snapshot), \
              patch.object(market, "get_concept_stocks", return_value=members) as constituents, \
@@ -261,7 +261,7 @@ class PicksRouteTests(unittest.TestCase):
             self.assertEqual(data["data_source"], "腾讯财经日线，按新浪复权因子等比前复权")
             self.assertFalse(data["cached"])
             self.assertTrue(self.client.get("/api/picks?scope=hot&window=year").get_json()["cached"])
-        constituents.assert_called_once_with("BK1173", top_n=market.PICK_PER_TOPIC)
+        constituents.assert_called_once_with("gn_gtdc", top_n=market.PICK_PER_TOPIC)
 
     def test_user_topic_and_validation(self):
         matched = {"concepts": [{"name": "机器人概念", "score": 1.0}], "total_related": 1, "match_status": "ok",
@@ -284,7 +284,7 @@ class PicksRouteTests(unittest.TestCase):
                 self.assertIn(message, response.get_json()["error"])
 
     def test_unavailable_quotes_return_503(self):
-        snapshot = {"topics": [{"name": "固态电池", "code": "BK1173", "change_pct": 2.5}]}
+        snapshot = {"topics": [{"name": "固态电池", "code": "gn_gtdc", "change_pct": 2.5}]}
         with patch.object(market, "get_hot_news", return_value=snapshot), \
              patch.object(market, "get_concept_stocks", return_value=[{"code": "300750", "name": "宁德时代"}]), \
              patch.object(market, "http_get", return_value=(None, "offline")):

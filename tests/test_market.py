@@ -16,6 +16,7 @@ class MarketTests(unittest.TestCase):
     def setUp(self):
         market._cache.clear()
         market._commentary_cache.clear()
+        market._source_health.clear()
 
     def test_float_eastmoney_percent_not_rescaled(self):
         response = Mock()
@@ -29,14 +30,16 @@ class MarketTests(unittest.TestCase):
         self.assertEqual(stock['change_pct'], 5.67)
         self.assertEqual(stock['turnover'], 2.5)
 
-    def test_search_falls_back_on_jsonp_or_html(self):
-        broken = Mock()
-        broken.json.side_effect = ValueError('not JSON')
+    def test_search_without_local_list_asks_sina_only(self):
+        # 东方财富搜索已失效，本地名单不存在时只问新浪一次
         fallback = Mock(text='var suggestvalue="贵州茅台,11,600519,sh600519,贵州茅台,,;";')
-        with patch.object(market, 'http_get', side_effect=[(broken, None), (fallback, None)]):
+        with patch.object(market, 'LOCAL_STOCK_LIST', Path('/nonexistent/stocks.csv')), \
+             patch.object(market, 'http_get', return_value=(fallback, None)) as upstream:
             result = market.search_stocks('茅台')
         self.assertEqual(result[0]['code'], '600519')
         self.assertEqual(result[0]['name'], '贵州茅台')
+        self.assertEqual(upstream.call_count, 1)
+        self.assertIn('sinajs', upstream.call_args.args[0])
 
     def test_topics_are_derived_and_ranked_from_fetched_boards(self):
         boards = [dict(name='测试板块甲', code='BK1001', change_pct=1.2, amount=1e9, source='东方财富', kind='board'),
@@ -47,11 +50,11 @@ class MarketTests(unittest.TestCase):
         self.assertNotIn('人工智能', snapshot['hot_topics'])
 
     def test_ranked_hot_topics_survive_missing_quote_fields(self):
-        with patch.object(market, "http_get", return_value=(None, "offline")), \
-             patch.object(market, "em_list", side_effect=[([], 0), ([{"f12": "BK0896", "f14": "白酒"}], 1)]):
+        text = 'var S_Finance_bankuai_class = {"gn_bjgn":"gn_bjgn,白酒概念,20,,,,,,sh600519,,,,"};'
+        with patch.object(market, "http_get", return_value=(Mock(text=text), None)):
             boards = market.fetch_trending_boards()
         topic = market.build_hot_snapshot(boards, [])["topics"][0]
-        self.assertEqual(topic["name"], "白酒")
+        self.assertEqual((topic["name"], topic["code"], topic["source"]), ("白酒概念", "gn_bjgn", "新浪财经"))
         self.assertIsNone(topic["change_pct"])
         self.assertIsNone(topic["amount"])
 
@@ -134,24 +137,24 @@ class MarketTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
 
 
-    def test_catalogue_paginates_and_deduplicates(self):
-        rows = [{"f12": f"BK{n:04d}", "f14": "白酒" if n == 209 else f"板块{n}"}
-                for n in range(210)]
-        with patch.object(market, "em_list", side_effect=lambda fs, page, size, fields, sort:
-                          (rows[(page - 1) * size:page * size], len(rows))) as upstream:
-            result = market.search_concepts("白酒")
-            self.assertEqual(result[0]["code"], "BK0209")
-            self.assertEqual(upstream.call_count, 3)
-            self.assertEqual(len(market.get_all_concepts()), 210)
-            self.assertEqual(upstream.call_count, 3)
+    def test_catalogue_merges_sina_concepts_and_industries(self):
+        concept = 'var S_Finance_bankuai_class = {"gn_bjgn":"gn_bjgn,白酒概念,20,1,0,1.5,1,2,sh600519,1,1,1,贵州茅台"};'
+        industry = 'var S_Finance_bankuai_sinaindustry = {"new_mthy":"new_mthy,煤炭行业,30,1,0,-0.5,1,2,sh601088,1,1,1,中国神华"};'
+        with patch.object(market, "http_get", side_effect=lambda url, **kwargs:
+                          (Mock(text=concept if "newFLJK" in url else industry), None)) as upstream:
+            self.assertEqual(market.search_concepts("白酒")[0], {"code": "gn_bjgn", "name": "白酒概念", "score": 1.0})
+            self.assertEqual(market.search_concepts("煤炭")[0]["code"], "new_mthy")  # 「行业」后缀也去掉再比较
+            self.assertEqual(len(market.get_all_concepts()), 2)
+        self.assertEqual(upstream.call_count, 2)  # 两份目录都取到了，之后用缓存
 
     def test_incomplete_catalogue_is_not_cached(self):
-        row = {"f12": "BK0896", "f14": "白酒"}
-        with patch.object(market, "em_list", side_effect=lambda fs, page, **opts:
-                          ([row], 110) if page == 1 else ([], 0)), \
-             patch.object(market, "fetch_concept_directory", return_value=[]):
-            self.assertEqual(market.get_all_concepts(), [{"code": "BK0896", "name": "白酒"}])
+        concept = 'var S_Finance_bankuai_class = {"gn_bjgn":"gn_bjgn,白酒概念,20,1,0,1.5,1,2,sh600519,1,1,1,贵州茅台"};'
+        with patch.object(market, "http_get", side_effect=lambda url, **kwargs:
+                          (Mock(text=concept), None) if "newFLJK" in url else (None, "offline")):
+            self.assertEqual(market.get_all_concepts(), [{"code": "gn_bjgn", "name": "白酒概念"}])
             self.assertIsNone(market._cache_get("concepts:all"))
+            with self.assertRaises(market.SourceUnavailable):  # 目录不全时找不到，不能说成「没有这个话题」
+                market.search_concepts("煤炭")
 
     def test_match_filters_ineligible_securities_and_batches_only_displayed_rows(self):
         stocks = [{"code": "399997", "name": "指数"}, {"code": "161725", "name": "基金"}]
@@ -176,14 +179,17 @@ class MarketTests(unittest.TestCase):
             self.assertEqual(upstream.call_count, 2)
 
     def test_trends_preserve_lots_and_only_latest_session(self):
+        # 腾讯分时取不到时才用东方财富分时
         response = Mock()
         response.json.return_value = {"data": {"preClose": 10, "trends": [
             "2026-11-04 15:00,10,10,10,10,13,13000,10.01",
             "2026-11-05 09:31,10,10.5,10.5,10,20,20700,10.35",
         ]}}
-        with patch.object(market, "http_get", return_value=(response, None)) as upstream:
+        with patch.object(market, "http_get", side_effect=lambda url, **kwargs:
+                          (None, "offline") if "gtimg" in url else (response, None)) as upstream:
             data = market.get_intraday(1, "600519")
-        self.assertEqual(upstream.call_count, 1)
+        self.assertEqual(upstream.call_count, 2)
+        self.assertEqual(data["source"], "东方财富分时")
         self.assertEqual(data["trade_date"], "2026-11-05")
         self.assertEqual(data["minutes"][0]["volume"], 20)
         self.assertEqual(data["minutes"][0]["avg_price"], 10.35)
@@ -199,15 +205,16 @@ class MarketTests(unittest.TestCase):
         book.save(buffer)
         self.assertEqual(market.parse_cni_samples(buffer.getvalue()), ({"000001": "新样本"}, "2026-11-05"))
 
-    def test_news_rejects_non_article_jsonp_and_does_not_cache_failure(self):
-        bad = Mock(text='callback({"result":{"passportWeb":[]}});')
-        good = Mock(text='callback({"result":{"cmsArticleWebOld":[{"title":"<em>白酒</em>资讯","url":"https://example.com/article"}]}});')
-        for response in (bad, good):
-            response.json.side_effect = ValueError("JSONP")
-        with patch.object(market, "http_get", side_effect=[(bad, None), (good, None)]):
+    def test_topic_news_does_not_cache_failure(self):
+        today = datetime.now(market.CHINA_TZ).strftime("%a, %d %b %Y 08:00:00 GMT")
+        rss = ('<rss><channel><item><title>白酒板块走强 - 测试财经</title><link>https://example.com/article</link>'
+               f'<pubDate>{today}</pubDate><source>测试财经</source></item></channel></rss>').encode()
+        with patch.object(market, "http_get", side_effect=[(None, "offline"), (Mock(content=rss), None)]) as upstream:
             with self.assertRaises(market.SourceUnavailable):
-                market.search_eastmoney_news("白酒")
-            self.assertEqual(market.search_eastmoney_news("白酒")[0]["title"], "白酒资讯")
+                market.search_topic_news("白酒")
+            news = market.search_topic_news("白酒")
+        self.assertEqual((news[0]["title"], news[0]["source"]), ("白酒板块走强", "测试财经"))
+        self.assertIn("news.google.com", upstream.call_args.args[0])
 
     def test_flat_rsi_and_invalid_route_parameters(self):
         self.assertEqual(market.calc_rsi([12] * 20)[-1], 50)
@@ -238,7 +245,7 @@ class MarketTests(unittest.TestCase):
                 'f46': 1442.0, 'f60': 1438.0, 'f169': 2.06, 'f170': 0.14, 'f171': 1.04, 'f124': stamp}
 
         def fake_get(url, params=None, headers=None, timeout=8):
-            if 'sinajs' in url:
+            if 'sinajs' in url or 'gtimg' in url:  # 新浪和腾讯都取不到
                 return None, 'offline'
             response = Mock()
             response.json.return_value = {'rc': 0, 'data': {f: full[f] for f in params['fields'].split(',') if f in full}}
@@ -257,11 +264,11 @@ class MarketTests(unittest.TestCase):
 
     def test_http_get_retries_dropped_connection_but_not_timeout(self):
         ok = Mock()
-        with patch.object(market.requests, 'get', side_effect=[market.requests.ConnectionError('dropped'), ok]) as get, \
+        with patch.object(market._PROXIED, 'get', side_effect=[market.requests.ConnectionError('dropped'), ok]) as get, \
              patch.object(market.time, 'sleep'):
             self.assertIs(market.http_get('https://example.com')[0], ok)
         self.assertEqual(get.call_count, 2)
-        with patch.object(market.requests, 'get', side_effect=market.requests.Timeout('slow')) as get:
+        with patch.object(market._PROXIED, 'get', side_effect=market.requests.Timeout('slow')) as get:
             self.assertIsNone(market.http_get('https://example.com')[0])
         self.assertEqual(get.call_count, 1)
 
