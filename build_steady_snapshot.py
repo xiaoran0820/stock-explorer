@@ -16,6 +16,15 @@ from market_pool_backtest import (
 from steady_strategy import SNAPSHOT, breakout_reading
 
 
+def last_month_end(days):
+    """Index of the latest session known to close its month: the next session falls in a
+    later month, or the session is the month's last calendar day, so none can follow it."""
+    final = date.fromisoformat(days[-1])
+    if (final + timedelta(days=1)).month != final.month:
+        return len(days) - 1
+    return max(i for i in range(len(days) - 1) if days[i][:7] != days[i + 1][:7])
+
+
 def build(root, through):
     warmup = (date.fromisoformat(through) - timedelta(days=520)).isoformat()
     days, stocks, _ = load_market(root / "qlib_bin.tar.gz", warmup, through)
@@ -23,7 +32,7 @@ def build(root, through):
     metadata = load_stock_metadata(root / "stocks.csv")
     mask_before_listing(stocks, metadata, days)
     dividends, bonuses = read_dividends(root / "dividends", aliases)
-    month_end = max(i for i in range(len(days) - 1) if days[i][:7] != days[i + 1][:7])
+    month_end = last_month_end(days)
     as_of = days[month_end]
 
     metrics = {}

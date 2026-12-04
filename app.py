@@ -3,14 +3,17 @@
 功能: 大盘指数 / 自选股 / 分时图 / 多周期K线 / 技术指标(MACD/RSI/KDJ/BOLL) /
       指数成分股 / 热点话题匹配 / 资讯搜索
 
-数据源: 新浪财经(行情+K线+分时) + 东方财富(概念+新闻) + DuckDuckGo(网页搜索)
+数据源: 新浪财经(行情+K线+板块+快讯) + 腾讯财经(行情+分时+日线) + 东方财富(备用行情+公司资料)
+      + Google 新闻(话题资讯) + 本地股票名单(搜索)
 """
 
+import csv
 import json
 import os
 import re
 import time
 import math
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -18,16 +21,17 @@ from threading import Lock, Thread, Event
 from html import unescape
 from io import BytesIO
 from zipfile import BadZipFile
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from difflib import SequenceMatcher
 from collections import OrderedDict
 
 import requests
 import xlrd
+from requests.adapters import HTTPAdapter
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 from flask import Flask, jsonify, render_template, request
-from company_research import CNINFO_QUERY, collect_research, parse_window
+from company_research import CNINFO_QUERY, collect_research, parse_rss, parse_window
 from backtest_picker import (
     BUY_COST, SELL_COST, STRATEGIES, WINDOWS, bars_source_label, beijing_stock, factors_cache_key, fetch_qfq_factors,
     fetch_tencent_bars, forward_adjust, latest_signals, load_bars, pick_stocks, positive_bars,
@@ -54,24 +58,26 @@ HEADERS = {
 SINA_QUOTE_URL = "https://hq.sinajs.cn/list={symbols}"
 SINA_KLINE_URL = "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
 SINA_SUGGEST_URL = "https://suggest3.sinajs.cn/suggest/type=11"
+# 新浪板块排行：概念板块和新浪行业板块，每个板块带成分股数、涨跌幅、成交额
+SINA_CONCEPT_BOARDS = "https://money.finance.sina.com.cn/q/view/newFLJK.php?param=class"
+SINA_INDUSTRY_BOARDS = "https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php"
+SINA_BOARD_CODE = re.compile(r"(?:gn|new|hangye)_[0-9A-Za-z]+")
 
-# 东方财富 API
-EM_SEARCH_URL = "https://searchadapter.eastmoney.com/api/suggest/get"
+# 腾讯 API：实时行情（带市值、市盈率、换手率）和当日分时，响应很快
+TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q={symbols}"
+TENCENT_MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
+
+# 东方财富 API。2026-11 起它的列表、搜索、资讯和历史 K 线接口陆续失效（502 或返回别的内容），
+# 这里只留作个股指标、分时和批量行情的备用来源。
 EM_QUOTE_API = "https://push2.eastmoney.com/api/qt"
-# 82.push2 这类编号节点经常直接断开连接（实测 12 次只成功 1 次），主域名稳定得多
 EM_CLIST_URL = "https://push2.eastmoney.com/api/qt/clist/get"
-EM_KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
-EM_NEWS_URL = "https://search-api-web.eastmoney.com/search/jsonp"
 PERIODS = {"daily": 240, "weekly": 1200, "monthly": 7200}
 
-# 可选依赖
-try:
-    from ddgs import DDGS; HAS_DDGS = True
-except ImportError:
-    try:
-        from duckduckgo_search import DDGS; HAS_DDGS = True
-    except ImportError:
-        HAS_DDGS = False
+# Google 新闻索引：话题相关的财经报道
+GOOGLE_NEWS_RSS = "https://news.google.com/rss/search"
+
+# 本地全市场股票名单（随行情归档一起下载，不在 git 里）。搜索先查它，查不到再问新浪
+LOCAL_STOCK_LIST = Path(__file__).parent / ".cache" / "market-data" / "stocks.csv"
 
 # 缓存
 _cache = OrderedDict()
@@ -127,12 +133,90 @@ def similarity(a: str, b: str) -> float:
 def sina_symbol(market: int, code: str) -> str:
     return f"{'sh' if market == 1 else 'sz'}{code}"
 
+# ─── 联网：国内行情源直连，坏掉的接口自动跳过 ───
+
+# 这些行情源都在国内，直连最快。电脑开着代理软件（VPN）时，requests 默认让所有请求都绕道代理，
+# 实测慢 3～5 倍，还会报 ProxyError。设置环境变量 STOCK_USE_PROXY=1 可以改回走代理。
+# Google 新闻、AI 接口不在名单里，仍按系统代理设置联网。
+DOMESTIC_HOSTS = ("sina.com.cn", "sinajs.cn", "gtimg.cn", "eastmoney.com", "csindex.com.cn",
+                  "cnindex.com.cn", "cninfo.com.cn")
+SOURCE_FAILURE_LIMIT = 3    # 同一个接口连续失败这么多次……
+SOURCE_PAUSE_SECONDS = 120  # ……就暂停这么久：期间直接按失败处理，换备用来源，不再白等超时
+
+
+def _new_session(trust_env):
+    session = requests.Session()
+    session.trust_env = trust_env  # False：不读代理环境变量，也不读系统代理设置
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)  # 复用连接，省掉每次重新握手
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+_DIRECT = _new_session(trust_env=False)
+_PROXIED = _new_session(trust_env=True)
+
+
+def is_domestic(host):
+    return any(host == domain or host.endswith("." + domain) for domain in DOMESTIC_HOSTS)
+
+
+def session_for(url):
+    if is_domestic(urlsplit(url).hostname or "") and os.environ.get("STOCK_USE_PROXY") != "1":
+        return _DIRECT
+    return _PROXIED
+
+
+_source_health = {}
+_source_lock = Lock()
+
+
+def source_key(url):
+    """按接口记失败，不按域名：同一个域名下有的接口坏了，别的接口可能还好。
+    路径里带股票代码的那一段换成 *，同一个接口查不同股票算同一个。"""
+    parts = urlsplit(url)
+    return (parts.hostname or "") + re.sub(r"[^/]*[0-9]{6}[^/]*", "*", parts.path)
+
+
+def source_paused(key):
+    with _source_lock:
+        state = _source_health.get(key)
+        return bool(state and state["paused_until"] > time.monotonic())
+
+
+def record_source(key, error=None):
+    with _source_lock:
+        state = _source_health.setdefault(key, {"failures": 0, "paused_until": 0.0, "last_error": None,
+                                                 "last_ok": None, "last_failure": None})
+        if error is None:
+            state.update(failures=0, paused_until=0.0, last_ok=time.time())
+            return
+        state["failures"] += 1
+        state.update(last_error=error[:200], last_failure=time.time())
+        if state["failures"] >= SOURCE_FAILURE_LIMIT:
+            state["paused_until"] = time.monotonic() + SOURCE_PAUSE_SECONDS
+
+
+def is_source_failure(error):
+    """超时、断开连接、服务器出错（5xx）、限流（429）、拒绝访问（403）说明接口本身有问题；
+    404 之类只和这一次请求有关（比如股票代码不存在），不算。"""
+    if isinstance(error, (requests.Timeout, requests.ConnectionError)):
+        return True
+    response = getattr(error, "response", None)
+    return response is not None and (response.status_code >= 500 or response.status_code in (403, 429))
+
+
 def http_get(url, params=None, headers=None, timeout=8, retries=1):
+    key = source_key(url)
+    if source_paused(key):
+        return None, f"SourcePaused: {key} 连续失败，暂停 {SOURCE_PAUSE_SECONDS} 秒"
+    session = session_for(url)
     error = None
     for attempt in range(retries + 1):
         try:
-            r = requests.get(url, params=params, headers=headers or HEADERS, timeout=timeout, verify=True)
+            r = session.get(url, params=params, headers=headers or HEADERS, timeout=timeout, verify=True)
             r.raise_for_status()
+            record_source(key)
             return r, None
         except requests.Timeout as e:  # 超时不重试，避免等待时间翻倍
             error = e
@@ -144,7 +228,10 @@ def http_get(url, params=None, headers=None, timeout=8, retries=1):
         except Exception as e:
             error = e
             break
-    return None, f"{type(error).__name__}: {error}"
+    message = f"{type(error).__name__}: {error}"
+    if is_source_failure(error):
+        record_source(key, message)
+    return None, message
 
 def response_json(response, jsonp=False):
     if response is None:
@@ -234,36 +321,76 @@ def get_index_quotes():
 # 股票行情 & K线 & 分时 (新浪)
 # ═══════════════════════════════════════════════════════════════════
 
+_local_stocks = {"mtime": None, "rows": []}
+_local_stocks_lock = Lock()
+
+
+def local_stock_list():
+    """本地名单里仍在上市的沪深 A 股。文件不存在或读不了时返回 []，搜索改问新浪。"""
+    try:
+        mtime = LOCAL_STOCK_LIST.stat().st_mtime
+    except OSError:
+        return []
+    with _local_stocks_lock:
+        if _local_stocks["mtime"] != mtime:
+            rows = []
+            try:
+                with LOCAL_STOCK_LIST.open(encoding="utf-8", newline="") as file:
+                    for row in csv.DictReader(file):
+                        code = str(row.get("code") or "").strip()
+                        name = unicodedata.normalize("NFKC", str(row.get("name") or "")).strip()
+                        market = {"SH": 1, "SZ": 0}.get(str(row.get("exchange") or "").upper())
+                        if row.get("list_status") == "L" and name and market is not None and is_a_stock(code, market):
+                            rows.append({"code": code, "market": market, "name": name,
+                                         "spell": str(row.get("cnspell") or "").upper()})
+            except (OSError, UnicodeDecodeError, csv.Error):
+                rows = []
+            _local_stocks.update(mtime=mtime, rows=rows)
+        return _local_stocks["rows"]
+
+
+def search_local_stocks(keyword, limit=15):
+    """按代码、名称或拼音首字母（如 gzmt）在本地名单里找股票，越像的越靠前。"""
+    query = unicodedata.normalize("NFKC", keyword).strip()
+    rows = local_stock_list() if query else []
+    spell = query.upper() if query.isascii() and query.isalnum() else ""
+    ranked = []
+    for row in rows:
+        if query in (row["code"], row["name"]):
+            rank = 0
+        elif row["code"].startswith(query) or row["name"].startswith(query):
+            rank = 1
+        elif spell and row["spell"].startswith(spell):
+            rank = 2
+        elif query in row["name"]:
+            rank = 3
+        elif len(spell) >= 2 and spell in row["spell"]:
+            rank = 4
+        else:
+            continue
+        ranked.append((rank, len(row["name"]), row["code"], row))
+    ranked.sort(key=lambda item: item[:3])
+    return [{"code": row["code"], "market": row["market"], "name": row["name"],
+             "full_code": f"{'SH' if row['market'] else 'SZ'}{row['code']}"} for *_, row in ranked[:limit]]
+
+
 def search_stocks(keyword: str) -> list[dict]:
     keyword = keyword.strip()[:80]
     ck = _cache_key("search", keyword)
     cached = _cache_get(ck)
     if cached is not None:
         return cached
+    # 先查本地名单：不用联网，还能用拼音首字母。名单里没有的（比如名单更新后才上市的新股）再联网查
+    results = search_local_stocks(keyword)
     market, code = parse_stock_input(keyword)
     if code:
+        if results and results[0]["code"] == code:
+            return results[:1]
         info = get_stock_info(market, code)
         if info.get("name"):
             return [{"code": code, "market": market, "name": info["name"],
                      "full_code": f"{'SH' if market else 'SZ'}{code}"}]
-    results = []
-    r, _ = http_get(EM_SEARCH_URL, params={"input": keyword, "type": "14",
-        "count": "15"}, timeout=5)
-    if r is not None:
-        try:
-            qt = r.json().get("QuotationCodeTable", {})
-            for item in (qt.get("Data") or []) if isinstance(qt, dict) else []:
-                code = str(item.get("Code", ""))
-                if not re.fullmatch(r"\d{6}", code):
-                    continue
-                # Quotation market 0/1 is the mainland A-share universe used by this application.
-                if item.get("Classify") != "AStock" or not is_a_stock(code):
-                    continue
-                market = 1 if code.startswith(("6", "9")) else 0
-                results.append({"code": code, "market": market, "name": item.get("Name", ""),
-                    "full_code": f"{'SH' if market else 'SZ'}{code}"})
-        except (ValueError, TypeError, AttributeError):
-            pass
+    # 东方财富的搜索接口 2026-11 起返回的是用户搜索结果，不再是股票，所以只问新浪
     if not results:
         r, _ = http_get(SINA_SUGGEST_URL, params={"key": keyword}, timeout=5)
         if r is not None:
@@ -284,6 +411,58 @@ def search_stocks(keyword: str) -> list[dict]:
     return results[:15]
 
 
+EM_STOCK_FIELDS = ("code", "name", "price", "change_pct", "volume", "amount", "turnover", "market_cap")
+
+
+def tencent_time(stamp):
+    stamp = str(stamp or "")
+    if not re.fullmatch(r"[0-9]{14}", stamp):
+        return ""
+    return f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[8:10]}:{stamp[10:12]}:{stamp[12:]}"
+
+
+def tencent_quote(fields):
+    """腾讯行情的一行（用 ~ 分隔），换成和 em_stock 相同的单位：成交量（手）、成交额和市值（元）。
+    科创板（688、689 开头）的成交量单位是股，要除以 100。市盈率取动态市盈率，和东方财富的 f162 一致。"""
+    code = fields[2]
+    volume = optional_float(fields[36])
+    if volume is not None and code.startswith(("688", "689")):
+        volume /= 100
+    totals = fields[35].split("/")  # 「现价/成交量/成交额（元）」
+    amount = optional_float(totals[2]) if len(totals) == 3 else None
+    if amount is None and optional_float(fields[37]) is not None:
+        amount = optional_float(fields[37]) * 1e4  # 这一项的单位是万元
+    price, market_cap = optional_float(fields[3]), optional_float(fields[45])  # 总市值单位是亿元
+    return {"code": code, "name": unicodedata.normalize("NFKC", fields[1]).strip(),
+            "price": price if price and price > 0 else None, "change_pct": optional_float(fields[32]),
+            "volume": round(volume) if volume is not None else None, "amount": amount,
+            "turnover": optional_float(fields[38]),
+            "market_cap": market_cap * 1e8 if market_cap is not None else None,
+            "preclose": optional_float(fields[4]), "open": optional_float(fields[5]),
+            "high": optional_float(fields[33]), "low": optional_float(fields[34]),
+            "change_amt": optional_float(fields[31]), "amplitude": optional_float(fields[43]),
+            "pe": optional_float(fields[52]), "quote_time": tencent_time(fields[30])}
+
+
+def tencent_quotes(codes):
+    """腾讯实时行情，每次请求最多 50 只。返回 {代码: tencent_quote(...)}，取不到的代码不在里面。"""
+    codes = [code for code in dict.fromkeys(codes) if is_a_stock(code)]
+    result = {}
+    for start in range(0, len(codes), 50):
+        batch = codes[start:start + 50]
+        symbols = ",".join(sina_symbol(1 if code.startswith("6") else 0, code) for code in batch)
+        response, _ = http_get(TENCENT_QUOTE_URL.format(symbols=symbols), timeout=5)
+        if response is None:
+            continue
+        response.encoding = "gbk"
+        text = response.text if isinstance(response.text, str) else ""
+        for code, body in re.findall(r'v_(?:sh|sz)([0-9]{6})="([^"]*)"', text):
+            fields = body.split("~")
+            if code in batch and len(fields) > 52 and fields[2] == code:
+                result[code] = tencent_quote(fields)
+    return result
+
+
 def get_stock_info(market: int, code: str) -> dict:
     ck = _cache_key("info", market, code)
     cached = _cache_get(ck)
@@ -293,13 +472,17 @@ def get_stock_info(market: int, code: str) -> dict:
     symbol = sina_symbol(market, code)
     with ThreadPoolExecutor(max_workers=2) as pool:
         quote = pool.submit(http_get, SINA_QUOTE_URL.format(symbols=symbol))
-        metrics = pool.submit(http_get, f"{EM_QUOTE_API}/stock/get", params={
+        tencent = pool.submit(tencent_quotes, [code])
+        response, _ = quote.result()
+        metrics = tencent.result().get(code) or {}
+    data = {}
+    if not metrics:
+        # 腾讯取不到时，市值、市盈率和换手率问东方财富；新浪也失败时整份行情都靠这些字段，开盘/最高/最低/昨收/振幅不能漏
+        r, _ = http_get(f"{EM_QUOTE_API}/stock/get", params={
             "secid": f"{market}.{code}", "fltt": 2,
-            # 新浪失败时整份行情都靠这些字段，开盘/最高/最低/昨收/振幅不能漏
             "fields": "f57,f58,f116,f162,f168,f43,f44,f45,f46,f60,f169,f170,f171,f47,f48,f124",
         }, timeout=7)
-        response, _ = quote.result()
-        data = em_payload(metrics.result()[0])
+        data = em_payload(r)
     if str(data.get("f57")) != code:
         data = {}
     result = {}
@@ -317,6 +500,11 @@ def get_stock_info(market: int, code: str) -> dict:
                 "change_amt": round(price - preclose, 2) if price else None,
                 "amplitude": round((high - low) / preclose * 100, 2) if low > 0 else None,
                 "quote_time": f"{f[30]} {f[31]}" if len(f) > 31 else "", "quote_source": "新浪财经"}
+    if not result and metrics.get("name") and metrics.get("price"):
+        # 新浪取不到时，整份行情用腾讯的
+        result = {"code": code, "name": metrics["name"], "quote_source": "腾讯财经", "quote_time": metrics["quote_time"],
+                  **{key: metrics[key] for key in ("price", "high", "low", "open", "volume", "amount", "preclose",
+                                                   "change_amt", "change_pct", "amplitude")}}
     if not result and data.get("f58") and safe_float(data.get("f43")) > 0:
         stamp = safe_float(data.get("f124"))  # 行情更新时间（Unix 秒）
         result = {"code": code, "name": data["f58"], "quote_source": "东方财富",
@@ -327,10 +515,14 @@ def get_stock_info(market: int, code: str) -> dict:
             result[field] = optional_float(data.get(key))
     if not result:
         return {}
-    result.update(market_cap=optional_float(data.get("f116")), pe=optional_float(data.get("f162")),
-                  turnover_rate=optional_float(data.get("f168")),
-                  metrics_source="东方财富" if data else None)
-    if data:
+    if metrics:
+        result.update(market_cap=metrics["market_cap"], pe=metrics["pe"], turnover_rate=metrics["turnover"],
+                      metrics_source="腾讯财经")
+    else:
+        result.update(market_cap=optional_float(data.get("f116")), pe=optional_float(data.get("f162")),
+                      turnover_rate=optional_float(data.get("f168")),
+                      metrics_source="东方财富" if data else None)
+    if metrics or data:
         _cache_set(ck, result)
     return result
 
@@ -371,40 +563,73 @@ def get_intraday(market: int, code: str) -> dict:
     if cached:
         return cached
 
-    secid = f"{market}.{code}"
-    r, _ = http_get(f"{EM_QUOTE_API}/stock/trends2/get", params={
-        "secid": secid, "ndays": 1, "iscr": 0, "iscca": 0,
-        "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
-        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
-    }, timeout=7)
-    data = em_payload(r)
-    lines = data.get("trends") or []
-    source = "东方财富分时"
-    if not isinstance(lines, list) or not any(_minute_fields(line) for line in lines):
-        r, _ = http_get(EM_KLINE_URL, params={
-            "secid": secid, "klt": 1, "fqt": 0, "fields1": "f1,f2,f3,f4,f5,f6",
-            "fields2": "f51,f52,f53,f54,f55,f56,f57", "end": "20500101", "lmt": 240,
-        }, timeout=5)
+    symbol = sina_symbol(market, code)
+    r, _ = http_get(TENCENT_MINUTE_URL, params={"code": symbol}, timeout=5)
+    result = parse_tencent_minutes(response_json(r), symbol)
+    if result and result["minutes"]:
+        result.update(code=code, source="腾讯财经分时")
+    else:  # 腾讯取不到时用东方财富分时
+        r, _ = http_get(f"{EM_QUOTE_API}/stock/trends2/get", params={
+            "secid": f"{market}.{code}", "ndays": 1, "iscr": 0, "iscca": 0,
+            "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
+            "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+        }, timeout=7)
         data = em_payload(r)
-        lines = data.get("klines") or []
-        source = "东方财富分钟K线"
-    rows = [parts for line in lines if (parts := _minute_fields(line))] if isinstance(lines, list) else []
-    trade_date = max((parts[0][:10] for parts in rows), default=None)
-    minutes, volume, amount = [], 0, 0
-    for parts in rows:
-        if parts[0][:10] != trade_date:
-            continue
-        vol, price = int(safe_float(parts[5])), safe_float(parts[2])
-        volume += vol
-        amount += safe_float(parts[6])
-        avg = safe_float(parts[7]) if len(parts) > 7 else (amount / (volume * 100) if volume > 0 else price)
-        minutes.append({"time": parts[0], "price": price, "volume": vol, "avg_price": round(avg or price, 3)})
-    result = {"code": code, "name": data.get("name", ""), "preclose": safe_float(data.get("preClose")),
-              "minutes": minutes, "trade_date": trade_date, "source": source,
-              "is_today": trade_date == datetime.now(CHINA_TZ).strftime("%Y-%m-%d")}
-    if minutes:
+        lines = data.get("trends") or []
+        rows = [parts for line in lines if (parts := _minute_fields(line))] if isinstance(lines, list) else []
+        trade_date = max((parts[0][:10] for parts in rows), default=None)
+        minutes, volume, amount = [], 0, 0
+        for parts in rows:
+            if parts[0][:10] != trade_date:
+                continue
+            vol, price = int(safe_float(parts[5])), safe_float(parts[2])
+            volume += vol
+            amount += safe_float(parts[6])
+            avg = safe_float(parts[7]) if len(parts) > 7 else (amount / (volume * 100) if volume > 0 else price)
+            minutes.append({"time": parts[0], "price": price, "volume": vol, "avg_price": round(avg or price, 3)})
+        result = {"code": code, "name": data.get("name", ""), "preclose": safe_float(data.get("preClose")),
+                  "minutes": minutes, "trade_date": trade_date, "source": "东方财富分时"}
+    result["is_today"] = result["trade_date"] == datetime.now(CHINA_TZ).strftime("%Y-%m-%d")
+    if result["minutes"]:
         _cache_set(ck, result)
     return result
+
+
+def parse_tencent_minutes(body, symbol):
+    """腾讯当日分时 → 和东方财富分时相同的结构；格式不对时返回 None。
+    原始数据每行是「时分 价格 累计成交量 累计成交额」，这里换成每分钟成交量（手）和当时的均价。
+    科创板的成交量单位是股，要除以 100。只保留 9:30–11:30 和 13:00–15:00，收盘后的固定价格交易不算。"""
+    data = body.get("data") if isinstance(body, dict) else None
+    node = data.get(symbol) if isinstance(data, dict) else None
+    day_data = node.get("data") if isinstance(node, dict) else None
+    rows = day_data.get("data") if isinstance(day_data, dict) else None
+    day = str(day_data.get("date") or "") if isinstance(day_data, dict) else ""
+    if not isinstance(rows, list) or not re.fullmatch(r"[0-9]{8}", day):
+        return None
+    trade_date = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    in_shares = symbol[2:].startswith(("688", "689"))
+    minutes, previous = [], 0.0
+    for row in rows:
+        parts = str(row).split()
+        if len(parts) < 4 or not re.fullmatch(r"[0-9]{4}", parts[0]):
+            continue
+        hhmm = parts[0]
+        if not ("0930" <= hhmm <= "1130" or "1300" <= hhmm <= "1500"):
+            continue
+        price, total, amount = safe_float(parts[1]), safe_float(parts[2]), safe_float(parts[3])
+        if in_shares:
+            total /= 100
+        if price <= 0:
+            continue
+        minutes.append({"time": f"{trade_date} {hhmm[:2]}:{hhmm[2:]}", "price": price,
+                        "volume": max(round(total - previous), 0),
+                        "avg_price": round(amount / (total * 100), 3) if total > 0 else price})
+        previous = total
+    quotes = node.get("qt") if isinstance(node, dict) else None
+    quote = quotes.get(symbol) if isinstance(quotes, dict) else None
+    quote = quote if isinstance(quote, list) else []
+    return {"name": str(quote[1]) if len(quote) > 1 else "", "preclose": safe_float(quote[4]) if len(quote) > 4 else 0.0,
+            "minutes": minutes, "trade_date": trade_date}
 
 
 def _minute_fields(line):
@@ -531,8 +756,58 @@ def calc_all_indicators(kline_data):
 CSI_SAMPLE = "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/cons/{code}cons.xls"
 CNI_SAMPLE = "https://www.cnindex.com.cn/sample-detail/download-history"
 SINA_SAMPLE = "https://vip.stock.finance.sina.com.cn/corp/go.php/vII_NewestComponent/indexid/{code}.phtml"
-EM_DIRECTORY = "https://data.eastmoney.com/rzrq/gn.html"
 EM_QUOTE_FIELDS = "f12,f14,f2,f3,f5,f6,f7,f20"
+# 新浪行情中心：一次请求就能拿到指数成分股和它们的行情（按市值排序），比下载中证样本文件快得多。
+# 中证1000、创业大盘在新浪没有对应节点，仍用官方样本文件。
+SINA_NODE_API = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center."
+SINA_INDEX_NODES = {"sh000001": "zhishu_000001", "sz399001": "zhishu_399001", "sz399006": "zhishu_399006",
+                    "sh000688": "zhishu_000688", "sh000300": "hs300", "sh000905": "zhishu_000905"}
+_INDEX_MEMBER_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="index-members")
+
+
+def sina_stock(row):
+    """新浪行情中心的一行，换成和 em_stock 一样的字段和单位（成交量：手，金额与市值：元）。"""
+    price = optional_float(row.get("trade"))
+    shares = optional_float(row.get("volume"))
+    market_cap = optional_float(row.get("mktcap"))  # 新浪的市值单位是万元
+    return {"code": str(row.get("code", "")), "name": unicodedata.normalize("NFKC", str(row.get("name") or "")).strip(),
+            "price": price if price and price > 0 else None, "change_pct": optional_float(row.get("changepercent")),
+            "volume": round(shares / 100) if shares is not None else None, "amount": optional_float(row.get("amount")),
+            "turnover": optional_float(row.get("turnoverratio")),
+            "market_cap": market_cap * 1e4 if market_cap is not None else None}
+
+
+def sina_node_rows(node, size, sort):
+    r, _ = http_get(f"{SINA_NODE_API}getHQNodeData", params={
+        "page": 1, "num": size, "sort": sort, "asc": 0, "node": node, "symbol": ""}, timeout=6)
+    rows = response_json(r)
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def sina_node_count(node):
+    r, _ = http_get(f"{SINA_NODE_API}getHQNodeStockCountSimple", params={"node": node}, timeout=6)
+    try:
+        return int(response_json(r))
+    except (TypeError, ValueError):
+        return 0
+
+
+def sina_index_constituents(index_code, top_n):
+    """市值最大的 top_n 只成分股和行情；新浪没有这个指数或返回不完整时给 None，交回官方样本文件。"""
+    node = SINA_INDEX_NODES.get(index_code)
+    if not node:
+        return None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        total_future = pool.submit(sina_node_count, node)
+        rows = sina_node_rows(node, top_n, "mktcap")
+        total = total_future.result()
+    stocks = [sina_stock(row) for row in rows if re.fullmatch(r"[0-9]{6}", str(row.get("code", "")))]
+    if not total or len(stocks) < min(top_n, total):
+        return None
+    return {"stocks": stocks, "total": total, "source": "新浪财经行情中心",
+            "source_url": f"https://vip.stock.finance.sina.com.cn/mkt/#{node}", "sample_date": None,
+            "incomplete": False, "quote_source": "新浪财经",
+            "quotes_available": sum(s["price"] is not None for s in stocks)}
 
 
 def em_stock(row):
@@ -543,12 +818,14 @@ def em_stock(row):
 
 
 def batch_quotes(codes):
+    """一批股票的行情，字段同 em_stock。先问腾讯（一次 50 只，很快），腾讯缺的再问东方财富。"""
     codes = list(dict.fromkeys(c for c in codes if re.fullmatch(r"[0-9]{6}", c)))
     if not codes:
         return {}
-    result = {}
-    for start in range(0, len(codes), 50):
-        batch = codes[start:start + 50]
+    result = {code: {key: quote[key] for key in EM_STOCK_FIELDS} for code, quote in tencent_quotes(codes).items()}
+    missing = [code for code in codes if code not in result]
+    for start in range(0, len(missing), 50):
+        batch = missing[start:start + 50]
         secids = ",".join(f"{int(c.startswith(('6', '9')))}.{c}" for c in batch)
         r, _ = http_get(f"{EM_QUOTE_API}/ulist.np/get", params={
             "secids": secids, "fltt": 2, "fields": EM_QUOTE_FIELDS,
@@ -597,7 +874,8 @@ def get_index_members(index_code):
     members, sample_date = {}, None
     if index_code.startswith("sh"):
         url, source = CSI_SAMPLE.format(code=code), "中证指数官方样本"
-        response, _ = http_get(url)
+        # 中证的文件服务器有时要 8 秒以上才开始返回数据（实测 8.7 秒），等 8 秒就放弃会常常失败
+        response, _ = http_get(url, timeout=20)
         if response is not None:
             try:
                 sheet = xlrd.open_workbook(file_contents=response.content).sheet_by_index(0)
@@ -647,16 +925,21 @@ def get_index_constituents(index_code: str, top_n: int = 50):
     cached = _cache_get(ck)
     if cached:
         return cached
-    listing = get_index_members(index_code)
-    members = listing["members"]
-    codes = list(members)[:top_n]
-    quotes = batch_quotes(codes)
-    stocks = [{"price": None, "change_pct": None, "volume": None, "market_cap": None,
-               **quotes.get(code, {}), "code": code, "name": members[code]} for code in codes]
-    result = {"stocks": stocks, "total": len(members), "source": listing["source"],
-              "source_url": listing["source_url"], "sample_date": listing["sample_date"], "incomplete": listing["incomplete"],
-              "quote_source": "东方财富", "quotes_available": sum(s["price"] is not None for s in stocks)}
-    if result["quotes_available"] == len(stocks) and not result["incomplete"]:
+    # 官方样本文件可能要 8~20 秒，和新浪同时开始取：新浪几秒内给出完整名单就直接用，
+    # 新浪失败时官方文件已经下载了一段时间，不必再从头等（官方名单本身缓存 6 小时）
+    official = _INDEX_MEMBER_POOL.submit(get_index_members, index_code)
+    result = sina_index_constituents(index_code, top_n)
+    if result is None:
+        listing = official.result()
+        members = listing["members"]
+        codes = list(members)[:top_n]
+        quotes = batch_quotes(codes)
+        stocks = [{"price": None, "change_pct": None, "volume": None, "market_cap": None,
+                   **quotes.get(code, {}), "code": code, "name": members[code]} for code in codes]
+        result = {"stocks": stocks, "total": len(members), "source": listing["source"],
+                  "source_url": listing["source_url"], "sample_date": listing["sample_date"], "incomplete": listing["incomplete"],
+                  "quote_source": "腾讯财经", "quotes_available": sum(s["price"] is not None for s in stocks)}
+    if result["quotes_available"] == len(result["stocks"]) and not result["incomplete"]:
         _cache_set(ck, result)
     return result
 
@@ -670,46 +953,42 @@ def em_list(fs, page=1, size=100, sort="f3", fields=EM_QUOTE_FIELDS):
     return diff_rows(payload), int(safe_float(payload.get("total")))
 
 
-def fetch_concept_directory():
-    key = _cache_key("concepts", "directory")
-    cached = _cache_get(key)
-    if cached:
-        return cached
-    response, _ = http_get(EM_DIRECTORY, timeout=6)
+def sina_boards(url):
+    """新浪板块排行（概念或行业）。每个板块：代码、名称、成分股数、涨跌幅（%）、成交额（元）。取不到时返回 []。
+
+    原文是 var S_Finance_bankuai_class = {"gn_hwqc":"gn_hwqc,华为汽车,96,均价,涨跌额,涨跌幅,成交量,成交额,领涨股代码,..."}。"""
+    response, _ = http_get(url, timeout=6)
     if response is None:
         return []
-    result = [{"code": code, "name": _clean_text(name)} for code, name in
-            re.findall(r'href="/rzrq/(BK[0-9]+)\.html"[^>]*>([^<]+)</a>', response.text)]
-    _cache_set(key, result)
-    return result
+    response.encoding = "gb18030"
+    text = response.text if isinstance(response.text, str) else ""
+    start, end = text.find("{"), text.rfind("}")
+    try:
+        body = json.loads(text[start:end + 1]) if 0 <= start < end else {}
+    except ValueError:
+        return []
+    boards = []
+    for value in body.values() if isinstance(body, dict) else []:
+        fields = str(value).split(",")
+        name = unicodedata.normalize("NFKC", fields[1]).strip() if len(fields) > 1 else ""
+        if len(fields) < 8 or not SINA_BOARD_CODE.fullmatch(fields[0]) or not name:
+            continue
+        boards.append({"code": fields[0], "name": name, "count": int(safe_float(fields[2])),
+                       "change_pct": optional_float(fields[5]), "amount": optional_float(fields[7])})
+    return boards
 
 
 def get_all_concepts() -> list[dict]:
+    """新浪概念板块加新浪行业板块的目录（代码和名称）。两份都取到才缓存 1 小时。"""
     ck = _cache_key("concepts", "all")
     cached = _cache_get(ck)
     if cached:
         return cached
-
-    size = 100
-    def fetch_page(page):
-        return em_list("m:90+t:3", page=page, size=size, sort="f12", fields="f12,f14")
-    first, total = fetch_page(1)
-    rows = list(first)
-    if first and total > len(first):
-        pages = range(2, min(20, math.ceil(total / size)) + 1)
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            for page_rows, _ in pool.map(fetch_page, pages):
-                rows.extend(page_rows)
-    by_code = {row["f12"]: {"code": row["f12"], "name": row["f14"]} for row in rows
-               if re.fullmatch(r"BK[0-9]+", str(row.get("f12", ""))) and row.get("f14")}
-    complete = bool(total and len(by_code) == total)
-    if not complete:
-        # A changing sort order or an upstream error can leave holes. The public directory
-        # still supplies searchable board names, but an incomplete API catalogue is not cached.
-        for board in fetch_concept_directory():
-            by_code.setdefault(board["code"], board)
-    results = list(by_code.values())
-    if complete:
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        concept, industry = pool.map(sina_boards, (SINA_CONCEPT_BOARDS, SINA_INDUSTRY_BOARDS))
+    results = list({board["code"]: {"code": board["code"], "name": board["name"]}
+                    for board in concept + industry}.values())
+    if concept and industry:
         _cache_set(ck, results)
     return results
 
@@ -718,7 +997,8 @@ def search_concepts(keyword: str, top_n: int = 10) -> list[dict]:
     boards = get_all_concepts()
     if not boards:
         raise SourceUnavailable("概念目录暂不可用")
-    normalize = lambda value: re.sub(r"概念$", "", value.strip().lower())
+    # 新浪的板块名常带「概念」「行业」后缀（白酒概念、煤炭行业），比较前去掉
+    normalize = lambda value: re.sub(r"(概念|行业|板块)$", "", value.strip().lower())
     query = normalize(keyword)
     if not query:
         return []
@@ -741,20 +1021,15 @@ def search_concepts(keyword: str, top_n: int = 10) -> list[dict]:
 
 
 def get_concept_stocks(board_code: str, top_n: int = 30) -> list[dict]:
-    if not re.fullmatch(r"BK[0-9]+", board_code):
+    """新浪板块（gn_ 概念、new_ 行业）的沪深 A 股成分股和行情，按总市值从大到小。"""
+    if not SINA_BOARD_CODE.fullmatch(str(board_code or "")):
         return []
     ck = _cache_key("concept_stocks", board_code, top_n)
     cached = _cache_get(ck)
     if cached:
         return cached
-    r, _ = http_get(EM_CLIST_URL, params={
-        "fid": "f20", "po": 1, "pz": top_n, "pn": 1, "np": 1, "fltt": 2,
-        "invt": 2, "fs": f"b:{board_code}", "fields": EM_QUOTE_FIELDS,
-    }, timeout=5)
-    rows = diff_rows(em_payload(r))
-    if not rows:
-        rows, _ = em_list(f"b:{board_code}", size=top_n)
-    results = [em_stock(row) for row in rows if is_a_stock(row.get("f12"))]
+    results = [sina_stock(row) for row in sina_node_rows(board_code, top_n, "mktcap")
+               if is_a_stock(str(row.get("code", "")))]
     _cache_set(ck, results)
     return results
 
@@ -767,46 +1042,41 @@ def get_popular_stocks(top_n: int = 30) -> list[dict]:
     rows, _ = em_list("m:0+t:6+f:!2,m:0+t:13+f:!2,m:1+t:2+f:!2,m:1+t:23+f:!2",
                       size=top_n, sort="f5")
     results = [em_stock(row) for row in rows if is_a_stock(row.get("f12"))]
+    if not results:  # 东方财富列表接口出错时（例如返回 502），改用新浪的沪深 A 股成交量排行
+        results = [sina_stock(row) for row in sina_node_rows("hs_a", top_n, "volume")
+                   if is_a_stock(str(row.get("code", "")))]
     _cache_set(ck, results)
     return results
 
 
-def search_eastmoney_news(keyword: str, page_size: int = 10) -> list[dict]:
-    key = _cache_key("news", keyword, page_size)
+TOPIC_NEWS_DAYS = 14
+
+
+def search_topic_news(keyword: str, limit: int = 10) -> list[dict]:
+    """Google 新闻索引里最近两周提到这个话题的中文报道，新的在前。
+    先只找财经报道，冷门话题一篇都没有时再放宽。取不到时抛 SourceUnavailable，失败不缓存。"""
+    key = _cache_key("news", keyword, limit)
     cached = _cache_get(key)
     if cached:
         return cached
-    params = {"uid": "", "keyword": keyword, "type": ["cmsArticleWebOld"], "client": "web",
-              "clientType": "web", "clientVersion": "curr", "param": {"cmsArticleWebOld": {
-                  "searchScope": "default", "sort": "default", "pageIndex": 1, "pageSize": page_size,
-                  "preTag": "", "postTag": ""}}}
-    r, _ = http_get(EM_NEWS_URL, params={"cb": "stocknews", "param": json.dumps(params, ensure_ascii=False)},
-                    headers={**HEADERS, "Referer": "https://so.eastmoney.com/"}, timeout=5)
-    body = response_json(r, jsonp=True)
-    result = body.get("result") if isinstance(body, dict) else None
-    items = result.get("cmsArticleWebOld") if isinstance(result, dict) else None
-    if not isinstance(items, list):
-        raise SourceUnavailable("东方财富资讯暂不可用")
-    results = [{"title": _clean_text(item.get("title")), "summary": _clean_text(item.get("content")),
-                "url": item["url"], "date": item.get("date", ""), "source": item.get("mediaName") or "东方财富"}
-               for item in items if isinstance(item, dict) and item.get("title")
-               and str(item.get("url", "")).startswith(("https://", "http://"))]
+    today = datetime.now(CHINA_TZ).date()
+    term = keyword.replace('"', "")
+    records = None
+    for query in (f"{term} (股票 OR A股 OR 板块 OR 概念股) when:{TOPIC_NEWS_DAYS}d", f"{term} when:{TOPIC_NEWS_DAYS}d"):
+        params = {"q": query, "hl": "zh-CN", "gl": "CN", "ceid": "CN:zh-Hans"}
+        response, error = http_get(GOOGLE_NEWS_RSS, params=params, timeout=7)
+        if response is None and " 429 " in str(error):  # 短时间内查得多了会被限流（429），等一下再试一次
+            time.sleep(1.5)
+            response, _ = http_get(GOOGLE_NEWS_RSS, params=params, timeout=7)
+        records = parse_rss(response, today - timedelta(days=TOPIC_NEWS_DAYS), today)
+        if records["status"] == "unavailable" or records["items"]:
+            break
+    if records["status"] == "unavailable":
+        raise SourceUnavailable("资讯搜索暂不可用")
+    results = [{"title": item["title"], "summary": "", "url": item["url"], "date": item["date"],
+                "source": item["source"]} for item in records["items"][:limit]]
     _cache_set(key, results)
     return results
-
-
-def search_web(keyword: str, max_results: int = 8) -> list[dict]:
-    if not HAS_DDGS: return []
-    try:
-        with DDGS(timeout=5) as ddgs:
-            results = []
-            for r in ddgs.text(f"{keyword} 股票 A股", max_results=max_results):
-                results.append({"title": r.get("title", ""), "summary": r.get("body", ""),
-                    "url": r.get("href", ""), "source": "网页搜索"})
-            return results
-    except Exception as e:
-        print(f"[Web] {e}")
-    return []
 
 
 # Hot topics are derived from live concept-board rankings, never a fixed topic list.
@@ -849,24 +1119,21 @@ def fetch_market_news():
     return sorted(news, key=lambda n: n["timestamp"], reverse=True)[:30]
 
 
+# 不是题材的板块：指数成分、机构持股、业绩和财报、交易状态、市值和风格、地域等标签。
+# 新浪和东方财富的叫法都算上（旧缓存里可能还有东方财富的板块名）。
+NON_THEME_BOARDS = re.compile(
+    r"昨日|连板|涨停|首板|炸板|高振幅|高换手|融资融券|沪股通|深股通|MSCI|富时|标普|标准普尔|成份|成分|"
+    r"成长股|价值股|大盘|中盘|小盘|微盘|权重|趋势股|风格|基金|重仓|证金|季报|中报|年报|业绩|预增|预减|预升|预降|"
+    r"扭亏|破净|破发|百元股|低价股|新高|转债|ST|摘帽|HS300|深成500|创业板综|上证50|上证180|上证380|沪深300|"
+    r"中证500|中证1000|科创50|央企50|含GDR|含H股|含B股|股权激励|送转|解禁|参股|整体上市|分拆上市|资产注入|"
+    r"未股改|重组|次新|高校背景|外资背景|三板精选|股期|做市商|本地")
+
+
 def fetch_trending_boards():
-    r, _ = http_get("https://push2.eastmoney.com/api/qt/clist/get", params={
-        "pn": "1", "pz": "100", "po": "1", "np": "1", "fltt": "2", "invt": "2",
-        "fid": "f3", "fs": "m:90+t:3+f:!50", "fields": "f12,f14,f3,f6,f104,f105"}, timeout=8)
-    items = diff_rows(em_payload(r))
-    if not items:
-        items, _ = em_list("m:90+t:3", fields="f12,f14,f3,f6,f104,f105")
-    if not items:
-        items, _ = em_list("m:90+t:3", fields="f12,f14")
-    excluded = r"昨日|连板|涨停|首板|炸板|高振幅|高换手|融资融券|沪股通|深股通|MSCI|富时|标普|标准普尔|成份|成分|成长股|价值股|大盘股|中盘股|小盘股|微盘|基金|机构重仓|季报|中报|年报|预增|预减|扭亏|破净|破发|百元股|低价股|近期新高|历史新高|转债|ST板块|HS300|深成500|创业板综"
-    result = []
-    for item in items:
-        name, code = _clean_text(item.get("f14")), str(item.get("f12", ""))
-        if not name or not re.fullmatch(r"BK\d+", code) or re.search(excluded, name):
-            continue
-        result.append({"name": name, "code": code, "change_pct": optional_float(item.get("f3")),
-            "amount": optional_float(item.get("f6")), "source": "东方财富", "kind": "board"})
-    return result
+    """新浪概念板块的当日排行，去掉不是题材的标签类板块。"""
+    return [{"name": board["name"], "code": board["code"], "change_pct": board["change_pct"],
+             "amount": board["amount"], "source": "新浪财经", "kind": "board"}
+            for board in sina_boards(SINA_CONCEPT_BOARDS) if not NON_THEME_BOARDS.search(board["name"])]
 
 
 def build_hot_snapshot(boards, news):
@@ -894,7 +1161,7 @@ def build_hot_snapshot(boards, news):
     return {"hot_topics": [t["name"] for t in topics], "topics": topics,
             "em_news": [], "web_news": [], "news": news, "updated_at": now,
             "fetched_at": time.time(), "status": "ok" if boards and news else "partial",
-            "sources": {"topics": "东方财富概念板块" if boards else "新浪财经标题提取" if topics else "暂无可用数据",
+            "sources": {"topics": "新浪财经概念板块" if boards else "新浪财经标题提取" if topics else "暂无可用数据",
                         "news": "新浪财经" if news else "暂时不可用"}}
 
 
@@ -1035,8 +1302,10 @@ def match_query_to_stocks(query: str) -> dict:
 
 
 def topic_news(query, limit=8):
+    """话题资讯：先查 Google 新闻索引，查不到再从后台抓到的新浪快讯里找。
+    字段名沿用旧版（前端按这两个名字读取）：em_news 放主资讯源的结果，web_news 放备用来源的结果。"""
     try:
-        articles = search_eastmoney_news(query, limit)
+        articles = search_topic_news(query, limit)
         status = "ok"
     except SourceUnavailable:
         articles, status = [], "unavailable"
@@ -1045,8 +1314,8 @@ def topic_news(query, limit=8):
     snapshot = get_hot_news()
     local = [n for n in snapshot.get("news", []) if query.lower() in
              f"{n.get('title', '')} {n.get('summary', '')}".lower()][:limit]
-    web = local or search_web(query, limit)
-    return {"em_news": [], "web_news": web, "news_status": "fallback" if web else status, "news_primary_status": status}
+    return {"em_news": [], "web_news": local, "news_status": "fallback" if local else status,
+            "news_primary_status": status}
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1258,8 +1527,8 @@ def post_research_form(url, data):
     if url != CNINFO_QUERY:
         return None
     try:
-        response = requests.post(url, data=data, timeout=7, verify=True,
-                                 headers={**HEADERS, "Referer": "https://www.cninfo.com.cn/"})
+        response = session_for(url).post(url, data=data, timeout=7, verify=True,
+                                         headers={**HEADERS, "Referer": "https://www.cninfo.com.cn/"})
         response.raise_for_status()
         return response
     except requests.RequestException:
@@ -1296,8 +1565,9 @@ def hot_topic_universe():
     boards = []
     for topic in topics:
         code = topic.get("code")
-        if not re.fullmatch(r"BK[0-9]+", str(code or "")):
-            try:  # 从资讯标题提取的话题没有板块代码，按名称找对应的概念板块
+        if not SINA_BOARD_CODE.fullmatch(str(code or "")):
+            # 从资讯标题提取的话题没有板块代码，旧缓存里是东方财富的代码（BK 开头），都按名称找新浪的板块
+            try:
                 found = search_concepts(topic["name"], top_n=1)
             except SourceUnavailable:
                 found = []
@@ -1399,23 +1669,11 @@ def steady_live_bars(market, code, now):
 
     bars = closed_bars(fetch_tencent_bars(quick_get, market, code, 128), now) if is_a_stock(code, market) else []
     source = "腾讯财经日线"
-    if len(bars) < 120:
-        response, _ = quick_get(EM_KLINE_URL, {
-            "secid": f"{market}.{code}", "klt": 101, "fqt": 0, "lmt": 128, "end": "20500101",
-            "fields1": "f1,f2,f3,f4,f5,f6", "fields2": "f51,f52,f53,f54,f55",
-        }, 3)
-        em_bars = []
-        for line in em_payload(response).get("klines") or ():
-            if not isinstance(line, str):
-                continue
-            fields = line.split(",")
-            if len(fields) >= 5:
-                day, opening, close, high, low = fields[:5]
-                em_bars.append({"date": day, "open": safe_float(opening), "close": safe_float(close),
-                                "high": safe_float(high), "low": safe_float(low)})
-        em_bars = closed_bars(positive_bars(em_bars), now)
-        if len(em_bars) > len(bars):
-            bars, source = em_bars, "东方财富日线"
+    if len(bars) < 120 and is_a_stock(code, market):
+        # 腾讯取不全时用新浪日线（个股图表用的同一份不复权日线）；东方财富的历史 K 线接口 2026-11 起经常断开
+        sina_bars = closed_bars(positive_bars(get_kline(market, code, "daily", 128)), now)
+        if len(sina_bars) > len(bars):
+            bars, source = sina_bars, "新浪财经日线"
     # 两个来源都是不复权价，统一按新浪复权因子等比前复权。取不到因子时不用这些日线：
     # 红利股几乎每半年除权一次，不复权价会让均线、55 日高点和止损都算错，改用本地归档或提示暂不可用。
     adjusted = None
@@ -1611,6 +1869,22 @@ def api_match():
         news = pool.submit(topic_news, query)
         match_result = match_query_to_stocks(query)
         return jsonify({"query": query, **match_result, **news.result()})
+
+
+# ─── 数据源状态 ───
+
+@app.route("/api/sources")
+def api_sources():
+    """各数据接口最近的情况：连续失败几次、是否暂停、最后一次出错和成功的时间。
+    浏览器打开 http://localhost:8080/api/sources 就能看到是哪个来源出了问题。"""
+    now = time.monotonic()
+    stamp = lambda value: datetime.fromtimestamp(value, CHINA_TZ).isoformat(timespec="seconds") if value else None
+    with _source_lock:
+        rows = [{"endpoint": key, "failures": state["failures"], "paused": state["paused_until"] > now,
+                 "resume_in_seconds": max(0, round(state["paused_until"] - now)), "last_error": state["last_error"],
+                 "last_ok": stamp(state["last_ok"]), "last_failure": stamp(state["last_failure"])}
+                for key, state in sorted(_source_health.items())]
+    return jsonify(sources=rows, domestic_direct=os.environ.get("STOCK_USE_PROXY") != "1")
 
 
 # ─── 新闻 ───
