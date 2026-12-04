@@ -58,6 +58,7 @@ let state = {
     watchlist: [],
     selectedIndex: null,
     chartInstances: {},
+    chartRenderers: {},      // 每张图"按配色生成 option"的函数，换深浅色时用它重画
     discoverLoaded: false,
     hashReady: false,        // true after initial hash handled
 };
@@ -140,59 +141,106 @@ window.addEventListener('hashchange', () => {
 });
 
 /* ═══════════════════════════════════════════════════════
-   Theme Management
+   Theme Management — 没手动选过时跟随系统深浅色
+   （首帧的 data-theme 由 index.html 头部的小脚本先设好）
    ═══════════════════════════════════════════════════════ */
 
-function loadTheme() {
-    const theme = localStorage.getItem('theme') || 'dark';
+const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
+
+function storedTheme() {
+    try {
+        const theme = localStorage.getItem('theme');
+        return theme === 'light' || theme === 'dark' ? theme : null;
+    } catch { return null; }
+}
+
+function currentTheme() {
+    return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+}
+
+function applyTheme(theme) {
     document.documentElement.dataset.theme = theme;
     updateThemeButton(theme);
+    const meta = $('meta[name="theme-color"]');
+    if (meta) meta.content = theme === 'dark' ? '#000000' : '#f5f5f7';
+    updateAllChartThemes();
+}
+
+function loadTheme() {
+    applyTheme(storedTheme() || (systemDarkQuery.matches ? 'dark' : 'light'));
+    systemDarkQuery.addEventListener('change', event => {
+        if (!storedTheme()) applyTheme(event.matches ? 'dark' : 'light');
+    });
 }
 
 function saveTheme(theme) {
-    localStorage.setItem('theme', theme);
+    try { localStorage.setItem('theme', theme); } catch {}
 }
 
 function updateThemeButton(theme) {
     const btn = $('#btn-theme-toggle');
-    if (btn) { btn.textContent = theme === 'light' ? '☼' : '◐'; btn.setAttribute('aria-label', theme === 'light' ? '切换深色主题' : '切换浅色主题'); }
-}
-
-function getChartTheme() {
-    const light = document.documentElement.dataset.theme === 'light';
-    return {
-        bg: light ? '#ffffff' : '#10161f',
-        text: light ? '#566c7a' : '#a2afbf',
-        grid: light ? '#e1e7eb' : '#24303e',
-        border: light ? '#bccbd2' : '#38485b',
-    };
+    if (!btn) return;
+    const label = theme === 'dark' ? '切换到浅色模式' : '切换到深色模式';
+    btn.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${theme === 'dark' ? 'i-sun' : 'i-moon'}"/></svg>`;
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
 }
 
 function toggleTheme() {
-    const current = document.documentElement.dataset.theme || 'dark';
-    const next = current === 'dark' ? 'light' : 'dark';
-    document.documentElement.dataset.theme = next;
+    const next = currentTheme() === 'dark' ? 'light' : 'dark';
     saveTheme(next);
-    updateThemeButton(next);
-    updateAllChartThemes();
+    applyTheme(next);
 }
 
+// 图表配色：和页面的苹果风格配色一致，红涨绿跌
+const CHART_FONT = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif';
+const CHART_THEMES = {
+    light: {
+        title: '#1d1d1f', text: '#6e6e73', axis: '#d2d2d7', grid: '#ececf0', muted: '#8e8e93', warn: '#c93400',
+        up: '#d70015', down: '#1a7f37',
+        upFill: 'rgba(215,0,21,0.5)', downFill: 'rgba(26,127,55,0.5)', flatFill: 'rgba(142,142,147,0.45)',
+        upBar: 'rgba(215,0,21,0.6)', downBar: 'rgba(26,127,55,0.6)',
+        line: '#0071e3', area: ['rgba(0,113,227,0.16)', 'rgba(0,113,227,0)'], avg: '#ff9500',
+        ma: {ma5: '#ff9500', ma10: '#0071e3', ma20: '#af52de', ma60: '#8e8e93', ma120: '#a2845e', ma250: '#30b0c7'},
+        bollBand: '#5856d6', bollMid: '#a2845e',
+        dif: '#0071e3', dea: '#ff9500', rsi: '#af52de', k: '#ff9500', d: '#0071e3', j: '#af52de',
+        tooltipBg: 'rgba(255,255,255,0.94)', tooltipBorder: '#e5e5ea', tooltipText: '#1d1d1f',
+        tooltipShadow: '0 8px 28px rgba(0,0,0,0.12)',
+        pointer: '#8e8e93', pointerLabel: '#6e6e73', pointerLabelText: '#ffffff',
+        zoomBg: 'rgba(118,118,128,0.06)', zoomFill: 'rgba(0,113,227,0.12)', zoomLine: '#c7c7cc',
+        zoomArea: 'rgba(142,142,147,0.18)', zoomSelArea: 'rgba(0,113,227,0.14)', zoomHandle: '#ffffff',
+        mask: 'rgba(255,255,255,0.6)',
+    },
+    dark: {
+        title: '#f5f5f7', text: '#98989d', axis: '#3a3a3c', grid: '#2c2c2e', muted: '#8e8e93', warn: '#ff9f0a',
+        up: '#ff453a', down: '#30d158',
+        upFill: 'rgba(255,69,58,0.55)', downFill: 'rgba(48,209,88,0.5)', flatFill: 'rgba(142,142,147,0.45)',
+        upBar: 'rgba(255,69,58,0.65)', downBar: 'rgba(48,209,88,0.6)',
+        line: '#2997ff', area: ['rgba(41,151,255,0.24)', 'rgba(41,151,255,0)'], avg: '#ff9f0a',
+        ma: {ma5: '#ff9f0a', ma10: '#2997ff', ma20: '#bf5af2', ma60: '#98989d', ma120: '#ac8e68', ma250: '#40c8e0'},
+        bollBand: '#7d7aff', bollMid: '#ac8e68',
+        dif: '#2997ff', dea: '#ff9f0a', rsi: '#bf5af2', k: '#ff9f0a', d: '#2997ff', j: '#bf5af2',
+        tooltipBg: 'rgba(44,44,46,0.94)', tooltipBorder: '#3a3a3c', tooltipText: '#f5f5f7',
+        tooltipShadow: '0 8px 28px rgba(0,0,0,0.5)',
+        pointer: '#8e8e93', pointerLabel: '#48484a', pointerLabelText: '#f5f5f7',
+        zoomBg: 'rgba(118,118,128,0.12)', zoomFill: 'rgba(41,151,255,0.18)', zoomLine: '#48484a',
+        zoomArea: 'rgba(142,142,147,0.2)', zoomSelArea: 'rgba(41,151,255,0.2)', zoomHandle: '#636366',
+        mask: 'rgba(28,28,30,0.6)',
+    },
+};
+
+function getChartTheme() {
+    return CHART_THEMES[currentTheme()];
+}
+
+// 换深浅色：每张已画好的图用登记过的函数按新配色重画（不重新请求数据，K 线缩放位置保持）
 function updateAllChartThemes() {
     const theme = getChartTheme();
-    Object.values(state.chartInstances).forEach(c => {
-        try {
-            const option = c.getOption();
-            const light = document.documentElement.dataset.theme === 'light';
-            const replacements = light ? {'#10161f':theme.bg,'#a2afbf':theme.text,'#24303e':theme.grid,'#38485b':theme.border} : {'#ffffff':theme.bg,'#566c7a':theme.text,'#e1e7eb':theme.grid,'#bccbd2':theme.border};
-            function recolor(value) {
-                if (typeof value === 'string') return replacements[value] || value;
-                if (Array.isArray(value)) return value.map(recolor);
-                if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k,recolor(v)]));
-                return value;
-            }
-            c.setOption({...recolor(option), backgroundColor:theme.bg}, true);
-            c.resize();
-        } catch(e) {}
+    Object.entries(state.chartRenderers || {}).forEach(([id, build]) => {
+        const chart = state.chartInstances[id];
+        if (!chart || chart.isDisposed()) return;
+        try { chart.setOption({...build(theme), animation: false}, true); }
+        catch (e) { console.error('Chart theme error:', e); }
     });
 }
 
@@ -201,22 +249,28 @@ function updateAllChartThemes() {
    ═══════════════════════════════════════════════════════ */
 
 const DENSITY_LEVELS = ['compact', 'normal', 'relaxed'];
-const DENSITY_LABELS = { compact: '≡', normal: '☷', relaxed: '☰' };
+const DENSITY_NAMES = { compact: '紧凑', normal: '标准', relaxed: '宽松' };
 
 function loadDensity() {
-    const density = localStorage.getItem('density') || 'normal';
+    let density = 'normal';
+    try { density = localStorage.getItem('density') || 'normal'; } catch {}
+    if (!DENSITY_LEVELS.includes(density)) density = 'normal';
     document.documentElement.dataset.density = density;
     updateDensityButton(density);
 }
 
 function saveDensity(density) {
-    localStorage.setItem('density', density);
+    try { localStorage.setItem('density', density); } catch {}
 }
 
 function updateDensityButton(density) {
     const btn = $('#btn-density-toggle');
-    if (btn) btn.textContent = DENSITY_LABELS[density] || '📏';
-    if (btn) btn.title = `间距: ${density} — 点击切换 (紧凑 → 正常 → 宽松)`;
+    if (!btn) return;
+    const level = DENSITY_LEVELS.includes(density) ? density : 'normal';
+    const label = `显示间距：${DENSITY_NAMES[level]}，点击切换（紧凑、标准、宽松）`;
+    btn.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#i-density-${level}"/></svg>`;
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
 }
 
 function toggleDensity() {
@@ -232,11 +286,31 @@ function toggleDensity() {
     });
 }
 
-// Dynamic chart theme getters (replaces constants)
-function chartBg() { return getChartTheme().bg; }
-function chartText() { return getChartTheme().text; }
-function chartGrid() { return getChartTheme().grid; }
-function chartBorder() { return getChartTheme().border; }
+/* ═══════════════════════════════════════════════════════
+   主导航分段控件：选中块滑到当前标签
+   各处代码只切换 .mtab 的 active，这里监听变化后移动滑块
+   ═══════════════════════════════════════════════════════ */
+
+function initTabThumb() {
+    const nav = $('.main-tabs');
+    if (!nav || typeof ResizeObserver === 'undefined') return;
+    const thumb = document.createElement('span');
+    thumb.className = 'tab-thumb';
+    thumb.setAttribute('aria-hidden', 'true');
+    nav.prepend(thumb);
+    const place = () => {
+        const active = nav.querySelector('.mtab.active');
+        if (!active) { thumb.style.visibility = 'hidden'; return; }
+        thumb.style.visibility = '';
+        thumb.style.width = `${active.offsetWidth}px`;
+        thumb.style.transform = `translateX(${active.offsetLeft}px)`;
+    };
+    place();
+    new MutationObserver(place).observe(nav, {subtree: true, attributes: true, attributeFilter: ['class']});
+    new ResizeObserver(place).observe(nav);
+    // 第一次放好位置后再打开过渡动画，避免页面一打开滑块从左边滑过来
+    requestAnimationFrame(() => requestAnimationFrame(() => nav.classList.add('has-thumb')));
+}
 
 /* ═══════════════════════════════════════════════════════
    Utilities
@@ -279,7 +353,7 @@ async function loadIndexQuotes() {
         renderBottomStrip(indices);
         renderIndexCards(indices);
         const quoteTime = indices.map(i => i.quote_time || '').sort().at(-1);
-        $('#index-update').textContent = indices.length ? `行情 ${quoteTime || '时间暂不可用'} · 北京时间` : '行情源暂不可用';
+        $('#index-update').textContent = indices.length ? (quoteTime ? `行情更新于 ${quoteTime}（北京时间）` : '行情时间暂不可用') : '行情源暂不可用';
         updateMarketTime();
         return Boolean(indices.length);
     } catch {
@@ -320,6 +394,17 @@ function renderBottomStrip(indices) {
     });
 }
 
+// 当日区间轨道：灰轨是当日最低到最高（含昨收），色段是昨收到现价，竖线是昨收，圆点是现价
+function indexRangeTrack(i) {
+    const preclose = i.price - i.change_amt;
+    if (!(i.high > 0 && i.low > 0 && i.price > 0 && Number.isFinite(preclose) && preclose > 0)) return '';
+    const lo = Math.min(i.low, preclose, i.price), hi = Math.max(i.high, preclose, i.price);
+    if (!(hi > lo)) return '';
+    const pos = value => Math.round((value - lo) / (hi - lo) * 1000) / 10;
+    const at = pos(i.price), base = pos(preclose);
+    return `<span class="ic-range" style="--from:${Math.min(at, base)}%;--to:${Math.max(at, base)}%;--at:${at}%;--base:${base}%" aria-hidden="true"><i class="ic-range-fill"></i><i class="ic-range-base"></i><i class="ic-range-dot"></i></span>`;
+}
+
 function renderIndexCards(indices) {
     const container = $('#index-cards');
     if (!Array.isArray(indices) || !indices.length) {
@@ -327,11 +412,13 @@ function renderIndexCards(indices) {
     }
     container.innerHTML = indices.map(i => {
         const cls = i.change_pct > 0 ? 'idx-up' : i.change_pct < 0 ? 'idx-down' : '';
-        return `<button class="idx-card ${cls} ${state.selectedIndex?.code === i.code ? 'selected' : ''}" data-code="${escapeHTML(i.code)}" data-name="${escapeHTML(i.name)}" aria-label="查看${escapeHTML(i.name)}成分股">
-            <div class="ic-header"><span class="ic-name">${escapeHTML(i.name)}</span><span class="ic-code">${escapeHTML(i.code)}</span></div>
-            <div class="ic-price">${i.price.toFixed(2)}</div>
-            <div class="ic-change"><span class="change-badge">${colorSign(i.change_pct)}${i.change_pct.toFixed(2)}%</span><span>${colorSign(i.change_amt)}${i.change_amt.toFixed(2)}</span></div>
-            <div class="ic-detail"><span>最高<b>${i.high > 0 ? i.high.toFixed(2) : '--'}</b></span><span>最低<b>${i.low > 0 ? i.low.toFixed(2) : '--'}</b></span><span>成交额<b>${formatAmt(i.amount)}</b></span></div>
+        return `<button type="button" class="idx-card ${cls} ${state.selectedIndex?.code === i.code ? 'selected' : ''}" data-code="${escapeHTML(i.code)}" data-name="${escapeHTML(i.name)}" aria-label="查看${escapeHTML(i.name)}成分股">
+            <span class="ic-header"><span class="ic-name">${escapeHTML(i.name)}</span><span class="ic-code">${escapeHTML(i.code)}</span></span>
+            <span class="ic-price">${i.price.toFixed(2)}</span>
+            <span class="ic-change"><span class="change-badge">${colorSign(i.change_pct)}${i.change_pct.toFixed(2)}%</span><span>${colorSign(i.change_amt)}${i.change_amt.toFixed(2)}</span></span>
+            ${indexRangeTrack(i)}
+            <span class="ic-detail"><span><em>低</em><b>${i.low > 0 ? i.low.toFixed(2) : '--'}</b></span><span><em>高</em><b>${i.high > 0 ? i.high.toFixed(2) : '--'}</b></span></span>
+            <span class="ic-amount">成交额<b>${formatAmt(i.amount)}</b></span>
         </button>`;
     }).join('');
     container.querySelectorAll('.idx-card').forEach(card => {
@@ -395,27 +482,39 @@ async function loadConstituents(indexCode, name) {
     }
 }
 
+// 交易日轨道：上午盘 9:30–11:30、午休、下午盘 13:00–15:00，按北京时间填到现在
 function updateMarketTime() {
     const now = beijingTime();
     const day = now.getDay();
-    const h = now.getHours(), m = now.getMinutes();
-    const t = h * 60 + m;
+    const t = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
 
     const isWeekday = day >= 1 && day <= 5;
-    const morningOpen = 570, morningClose = 690;  // 9:30-11:30
-    const afternoonOpen = 780, afternoonClose = 900; // 13:00-15:00
+    const morning = [570, 690];     // 9:30-11:30
+    const afternoon = [780, 900];   // 13:00-15:00
 
-    let status;
-    if (!isWeekday) status = '周末休市';
-    else if (t < morningOpen) status = '未开盘';
-    else if (t >= morningOpen && t < morningClose) status = '交易时段';
-    else if (t >= morningClose && t < afternoonOpen) status = '午间休市';
-    else if (t >= afternoonOpen && t < afternoonClose) status = '交易时段';
-    else status = '已收盘';
+    let status, phase;
+    if (!isWeekday) { status = '周末休市'; phase = 'closed'; }
+    else if (t < morning[0]) { status = '未开盘'; phase = 'pre'; }
+    else if (t < morning[1]) { status = '上午交易中'; phase = 'open'; }
+    else if (t < afternoon[0]) { status = '午间休市'; phase = 'break'; }
+    else if (t < afternoon[1]) { status = '下午交易中'; phase = 'open'; }
+    else { status = '已收盘'; phase = 'closed'; }
 
     const el = $('#market-time');
-    if (el) el.textContent = `${status} · 北京时间`;
-    $('#market-date').textContent = new Date().toLocaleDateString('zh-CN', {timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',weekday:'short'});
+    if (el) el.textContent = status;
+    const date = $('#market-date');
+    if (date) date.textContent = `北京时间 ${new Date().toLocaleDateString('zh-CN', {timeZone:'Asia/Shanghai',month:'long',day:'numeric',weekday:'long'})}`;
+
+    const session = $('#session');
+    if (!session) return;
+    session.dataset.phase = phase;
+    [['#session-am', morning], ['#session-pm', afternoon]].forEach(([selector, [start, end]]) => {
+        const bar = $(selector);
+        if (!bar) return;
+        const progress = isWeekday ? Math.max(0, Math.min(1, (t - start) / (end - start))) : 0;
+        bar.style.setProperty('--p', `${(progress * 100).toFixed(2)}%`);
+        bar.parentElement.classList.toggle('live', phase === 'open' && progress > 0 && progress < 1);
+    });
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -441,7 +540,7 @@ async function loadPopularStocks() {
             const chgCls = s.change_pct > 0 ? 'wl-up' : s.change_pct < 0 ? 'wl-down' : '';
             const activeCls = state.currentStock && state.currentStock.code === s.code ? 'active' : '';
             return `<div class="wl-item ${activeCls}" data-code="${s.code}" data-market="${stockMarket(s.code)}" data-name="${escapeHTML(s.name)}" title="${escapeHTML(s.name)}  换手:${(s.turnover||0).toFixed(1)}% | 成交额:${formatAmt(s.amount)}">
-                <span class="wl-rank">${String(index + 1).padStart(2, '0')}</span>
+                <span class="wl-rank">${index + 1}</span>
                 <span class="wl-code">${s.code}</span>
                 <span class="wl-name">${escapeHTML(s.name)}</span>
                 <span class="wl-price ${chgCls}">${s.price>0?s.price.toFixed(2):'--'}</span>
@@ -526,7 +625,7 @@ function renderWatchlist() {
     $('#btn-clear-watchlist-strip').disabled = !state.watchlist.length;
 
     if (!state.watchlist.length) {
-        container.innerHTML = '<span class="wl-strip-empty">添加第一只自选股，关注它的每一次变化</span>';
+        container.innerHTML = '<span class="wl-strip-empty">还没有自选股，输入代码或名称即可添加。</span>';
         return;
     }
 
@@ -583,13 +682,11 @@ function updateStarButton() {
     if (!state.currentStock) { btn.style.display = 'none'; return; }
     btn.style.display = '';
     const starred = isInWatchlist(state.currentStock.code);
+    const label = starred ? '移出自选' : '加入自选';
     btn.setAttribute('aria-pressed', String(starred));
-    btn.setAttribute('aria-label', starred ? '移出自选' : '加入自选');
-    if (starred) {
-        btn.textContent = '★'; btn.classList.add('starred');
-    } else {
-        btn.textContent = '☆'; btn.classList.remove('starred');
-    }
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
+    btn.classList.toggle('starred', starred);   // 星形图标在 HTML 里，CSS 根据 starred 填色
 }
 
 function updateWatchlistHighlight() {
@@ -719,18 +816,85 @@ async function loadStockInfo(code, market) {
    Charts (ECharts)
    ═══════════════════════════════════════════════════════ */
 
-const UP_COLOR = '#f85149', DOWN_COLOR = '#3fb950';
-
 function initChart(domId) {
     const dom = $(`#${domId}`);
     if (!dom) return null;
     if (typeof echarts === 'undefined') { dom.innerHTML = dataState('图表组件加载失败，请检查网络后刷新页面'); return null; }
     let instance = state.chartInstances[domId];
     if (!instance || instance.isDisposed()) {
-        instance = echarts.init(dom, null, {backgroundColor: chartBg()});
+        instance = echarts.init(dom);
         state.chartInstances[domId] = instance;
     }
     return instance;
+}
+
+// 画图并登记"按配色生成 option"的函数；换深浅色时 updateAllChartThemes 会用它重画
+function drawChart(chart, domId, build) {
+    state.chartRenderers[domId] = build;
+    chart.setOption(build(getChartTheme()), true);
+}
+
+function showChartLoading(chart) {
+    const t = getChartTheme();
+    chart.showLoading('default', {text: '', color: t.line, maskColor: t.mask, spinnerRadius: 11, lineWidth: 2});
+}
+
+// 图表背景透明，直接用卡片的底色，深浅色切换时背景自动跟着变
+function chartBase() {
+    return {backgroundColor: 'transparent', textStyle: {fontFamily: CHART_FONT}};
+}
+
+function chartMessage(t, text, subtext = '') {
+    return {...chartBase(), title: {text, subtext, left: 'center', top: 'center',
+        textStyle: {color: t.title, fontSize: 15, fontWeight: 600, fontFamily: CHART_FONT},
+        subtextStyle: {color: t.text, fontSize: 12, fontFamily: CHART_FONT}}};
+}
+
+function chartTooltip(t, extra = {}) {
+    return {
+        confine: true,
+        backgroundColor: t.tooltipBg, borderColor: t.tooltipBorder, borderWidth: 1, padding: [8, 12],
+        textStyle: {color: t.tooltipText, fontSize: 12, fontFamily: CHART_FONT},
+        extraCssText: `border-radius:12px;box-shadow:${t.tooltipShadow};-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);`,
+        ...extra,
+        axisPointer: {
+            lineStyle: {color: t.pointer, type: 'dashed'}, crossStyle: {color: t.pointer},
+            label: {backgroundColor: t.pointerLabel, color: t.pointerLabelText, fontFamily: CHART_FONT, fontSize: 11, borderRadius: 4},
+            ...extra.axisPointer,
+        },
+    };
+}
+
+function categoryAxis(t, data, extra = {}) {
+    return {type: 'category', data, axisLabel: {color: t.text, fontSize: 11},
+        axisLine: {lineStyle: {color: t.axis}}, axisTick: {lineStyle: {color: t.axis}}, ...extra};
+}
+
+function valueAxis(t, extra = {}) {
+    return {type: 'value', splitLine: {lineStyle: {color: t.grid}}, axisLabel: {color: t.text, fontSize: 11}, ...extra};
+}
+
+// 成交量坐标轴用"万 / 亿"短写；窄屏（手机）上左边距太窄放不下，干脆不显示刻度
+function volumeAxis(t, narrow, extra = {}) {
+    const short = value => value >= 1e8 ? `${+(value / 1e8).toFixed(1)}亿` : value >= 1e4 ? `${+(value / 1e4).toFixed(0)}万` : String(value);
+    return valueAxis(t, {splitNumber: 2, axisLabel: {show: !narrow, color: t.text, fontSize: 11, formatter: short}, ...extra});
+}
+
+// 图宽小于 560px（手机）时，价格刻度画在图内侧，避免被左边距截断（左右边距和 K 线手势计算绑定，不能改）
+function isNarrowChart(chart) {
+    return chart.getWidth() < 560;
+}
+
+function zoomSliderStyle(t) {
+    return {
+        borderColor: 'transparent', backgroundColor: t.zoomBg, fillerColor: t.zoomFill,
+        dataBackground: {lineStyle: {color: t.zoomLine, width: 1}, areaStyle: {color: t.zoomArea}},
+        selectedDataBackground: {lineStyle: {color: t.line, width: 1}, areaStyle: {color: t.zoomSelArea}},
+        handleStyle: {color: t.zoomHandle, borderColor: t.axis, borderWidth: 1},
+        moveHandleStyle: {color: t.axis},
+        emphasis: {handleStyle: {borderColor: t.line}, moveHandleStyle: {color: t.line}},
+        textStyle: {color: t.text, fontSize: 11, fontFamily: CHART_FONT},
+    };
 }
 
 const indicatorPanels = {macd:'chart-indicator', kdj:'chart-indicator2', rsi:'chart-rsi'};
@@ -746,6 +910,7 @@ function disposeAllCharts() {
     $('#kline-gesture-hint').classList.add('hidden');
     Object.values(state.chartInstances).forEach(c => { if (!c.isDisposed()) c.dispose(); });
     state.chartInstances = {};
+    state.chartRenderers = {};
     Object.values(indicatorPanels).forEach(id => document.getElementById(id).classList.remove('show'));
 }
 
@@ -759,7 +924,7 @@ async function loadIntradayChart(code, market, name) {
         $('#chart-status').textContent = '图表组件暂不可用';
         return;
     }
-    chart.showLoading();
+    showChartLoading(chart);
 
     try {
         const r = await requestAPI(`/api/stock/${code}/intraday`);
@@ -769,11 +934,7 @@ async function loadIntradayChart(code, market, name) {
 
         if (!data.minutes || !data.minutes.length) {
             $('#chart-status').innerHTML = dataState('暂未取得分时行情', 'chart');
-            chart.setOption({
-                title: {text: '暂无分时数据', subtext: '当日非交易时段或无数据源', left: 'center', top: 'center',
-                    textStyle: {color: chartText(), fontSize: 14},
-                    subtextStyle: {color: '#8b949e', fontSize: 11}},
-            }, true);
+            drawChart(chart, 'chart-main', t => chartMessage(t, '暂无分时数据', '当日非交易时段或无数据源'));
             return;
         }
 
@@ -790,53 +951,51 @@ async function loadIntradayChart(code, market, name) {
         const pMin = Math.min(...allPrices), pMax = Math.max(...allPrices);
         const padding = (pMax - pMin) * 0.1 || pMax * 0.02;
 
-        // Title with date indicator for non-today data
-        const chartTitle = isToday ? {} : {
-            title: {
-                text: `分时图 (${tradeDate})`,
-                subtext: '⚠ 非当日数据，为最近交易日分时',
-                left: 'center', top: 2,
-                textStyle: { color: chartText(), fontSize: 12 },
-                subtextStyle: { color: '#d2991d', fontSize: 10 },
-            },
-        };
-
-        chart.setOption({
-            backgroundColor: chartBg(),
-            ...chartTitle,
-            tooltip: {trigger:'axis', axisPointer:{type:'cross'}},
-            grid: [{left:'8%',right:'4%',top:'5%',height:'55%'},{left:'8%',right:'4%',top:'68%',height:'20%'}],
-            xAxis: [{type:'category',data:times,gridIndex:0,axisLabel:{color:chartText(),fontSize:10},axisLine:{lineStyle:{color:chartBorder()}}},
-                    {type:'category',data:times,gridIndex:1,axisLabel:{show:false},axisLine:{lineStyle:{color:chartBorder()}}}],
-            yAxis: [{type:'value',gridIndex:0,min:pMin-padding,max:pMax+padding,splitLine:{lineStyle:{color:chartGrid()}},axisLabel:{color:chartText(),fontSize:10}},
-                    {type:'value',gridIndex:1,splitLine:{lineStyle:{color:chartGrid()}},axisLabel:{color:chartText(),fontSize:10}}],
-            series: [
-                {name:'价格',type:'line',xAxisIndex:0,yAxisIndex:0,data:prices,smooth:false,symbol:'none',
-                    lineStyle:{width:1.5,color:chartText()},areaStyle:{color:{type:'linear',x:0,y:0,x2:0,y2:1,
-                    colorStops:[{offset:0,color:'rgba(255,255,255,0.08)'},{offset:1,color:'rgba(255,255,255,0.01)'}]}}},
-                {name:'均价',type:'line',xAxisIndex:0,yAxisIndex:0,data:avgs,smooth:false,symbol:'none',
-                    lineStyle:{width:1,color:DOWN_COLOR,type:'dashed'}},
-                ...(preclose ? [{name:'昨收',type:'line',xAxisIndex:0,yAxisIndex:0,data:Array(times.length).fill(preclose),
-                    smooth:false,symbol:'none',lineStyle:{width:0.5,color:chartText(),type:'dotted'}}] : []),
-                {name:'成交量（手）',type:'bar',xAxisIndex:1,yAxisIndex:1,data:volumes.map((v,i)=>({
-                    value:v, itemStyle:{color:volumeColor(prices[i], i ? prices[i-1] : (preclose ?? prices[0]))}}))},
-            ],
-        }, true);
+        // 价格线用苹果蓝、均价线用橙色（A 股分时图的习惯），成交量柱按涨跌红绿
+        const priceGridTop = isToday ? '5%' : '14%';
+        drawChart(chart, 'chart-main', t => {
+            const narrow = isNarrowChart(chart);
+            return {
+                ...chartBase(),
+                animationDuration: 500,
+                ...(isToday ? {} : {title: {
+                    text: `分时图（${tradeDate}）`,
+                    subtext: '不是当天的数据，显示的是最近一个交易日的分时',
+                    left: 'center', top: 2,
+                    textStyle: {color: t.title, fontSize: 12, fontWeight: 600, fontFamily: CHART_FONT},
+                    subtextStyle: {color: t.warn, fontSize: 11, fontFamily: CHART_FONT},
+                }}),
+                tooltip: chartTooltip(t, {trigger: 'axis', axisPointer: {type: 'cross'}}),
+                grid: [{left:'8%',right:'4%',top:priceGridTop,height:isToday ? '55%' : '46%'},{left:'8%',right:'4%',top:'68%',height:'24%'}],
+                xAxis: [categoryAxis(t, times, {gridIndex: 0}),
+                        categoryAxis(t, times, {gridIndex: 1, axisLabel: {show: false}})],
+                yAxis: [valueAxis(t, {gridIndex: 0, min: pMin - padding, max: pMax + padding,
+                            axisLabel: {color: t.text, fontSize: 11, inside: narrow, formatter: value => value.toFixed(2)}}),
+                        volumeAxis(t, narrow, {gridIndex: 1})],
+                series: [
+                    {name:'价格',type:'line',xAxisIndex:0,yAxisIndex:0,data:prices,smooth:false,symbol:'none',
+                        lineStyle:{width:1.6,color:t.line},areaStyle:{color:{type:'linear',x:0,y:0,x2:0,y2:1,
+                        colorStops:[{offset:0,color:t.area[0]},{offset:1,color:t.area[1]}]}}},
+                    {name:'均价',type:'line',xAxisIndex:0,yAxisIndex:0,data:avgs,smooth:false,symbol:'none',
+                        lineStyle:{width:1.2,color:t.avg}},
+                    ...(preclose ? [{name:'昨收',type:'line',xAxisIndex:0,yAxisIndex:0,data:Array(times.length).fill(preclose),
+                        smooth:false,symbol:'none',lineStyle:{width:1,color:t.muted,type:'dashed'}}] : []),
+                    {name:'成交量（手）',type:'bar',xAxisIndex:1,yAxisIndex:1,data:volumes.map((v,i)=>({
+                        value:v, itemStyle:{color:volumeColor(t, prices[i], i ? prices[i-1] : (preclose ?? prices[0]))}}))},
+                ],
+            };
+        });
     } catch(e) {
         if (chart.isDisposed()) return;
         $('#chart-status').innerHTML = dataState('分时行情暂不可用', 'chart');
         chart.hideLoading();
-        chart.setOption({
-            title: {text: '分时数据加载失败', subtext: '请稍后重试', left: 'center', top: 'center',
-                textStyle: {color: '#f85149', fontSize: 14},
-                subtextStyle: {color: '#8b949e', fontSize: 11}},
-        }, true);
+        drawChart(chart, 'chart-main', t => chartMessage(t, '分时数据加载失败', '请稍后重试'));
         console.error('Intraday error:', e);
     }
 }
 
-function volumeColor(price, reference) {
-    return price > reference ? 'rgba(248,81,73,0.5)' : price < reference ? 'rgba(63,185,80,0.5)' : 'rgba(140,150,160,0.45)';
+function volumeColor(t, price, reference) {
+    return price > reference ? t.upFill : price < reference ? t.downFill : t.flatFill;
 }
 
 function bindKlineGestures(chart, viewport) {
@@ -1006,7 +1165,7 @@ async function loadKlineChart(code, market, period) {
         $('#chart-status').textContent = '图表组件暂不可用';
         return;
     }
-    mainChart.showLoading();
+    showChartLoading(mainChart);
 
     try {
         const r = await requestAPI(`/api/stock/${code}/chart?period=${period}`);
@@ -1015,7 +1174,7 @@ async function loadKlineChart(code, market, period) {
         mainChart.hideLoading();
         if (!result.data || !result.data.length) {
             $('#chart-status').innerHTML = dataState('暂未取得 K 线行情', 'chart');
-            mainChart.setOption({title:{text:'暂无数据',left:'center',top:'center',textStyle:{color:chartText()}}}, true);
+            drawChart(mainChart, 'chart-main', t => chartMessage(t, '暂无数据'));
             return;
         }
 
@@ -1026,86 +1185,84 @@ async function loadKlineChart(code, market, period) {
         const data = result.data;
         const initialStart = Math.max(0, 100 - Math.min(80, 100 * 80 / data.length));
         klineViewport ??= {code, period, start:initialStart, end:100};
-        const {start, end} = klineViewport;
+        const viewport = klineViewport;   // 重画时从这里读当前缩放位置，换深浅色后位置不变
         const mas = result.mas || {};
         const inds = result.indicators || {};
         const dates = data.map(d => d.date);
         const ohlc = data.map(d => [d.open, d.close, d.low, d.high]);
         const volumes = data.map(d => d.volume);
+        const showBoll = state.activeIndicators.has('boll') && Boolean(inds.boll);
+        const showVol = state.activeIndicators.has('vol');
 
-        const mainSeries = [
-            {name:'K线',type:'candlestick',xAxisIndex:0,yAxisIndex:0,data:ohlc,
-                itemStyle:{color:UP_COLOR,color0:DOWN_COLOR,borderColor:UP_COLOR,borderColor0:DOWN_COLOR}},
-        ];
-
-        const maColors = {ma5:'#f0c060',ma10:'#58a6ff',ma20:'#a371f7',ma60:'#8b949e',ma120:'#d2991d',ma250:'#f85149'};
-        Object.entries(mas).forEach(([key, vals]) => {
-            if (key.startsWith('ma')) {
-                mainSeries.push({name:key.toUpperCase(),type:'line',xAxisIndex:0,yAxisIndex:0,
-                    data:vals,smooth:true,symbol:'none',lineStyle:{width:1,color:maColors[key]||chartText()}});
-            }
-        });
-
-        if (state.activeIndicators.has('boll') && inds.boll) {
-            const b = inds.boll;
-            ['up','dn'].forEach(band => {
-                mainSeries.push({name:'BOLL '+band.toUpperCase(),type:'line',xAxisIndex:0,yAxisIndex:0,
-                    data:b[band],smooth:true,symbol:'none',lineStyle:{width:1,color:'#f85149',type:'dashed'}});
+        drawChart(mainChart, 'chart-main', t => {
+            const narrow = isNarrowChart(mainChart);
+            const series = [
+                {name:'K线',type:'candlestick',xAxisIndex:0,yAxisIndex:0,data:ohlc,
+                    itemStyle:{color:t.up,color0:t.down,borderColor:t.up,borderColor0:t.down}},
+            ];
+            Object.entries(mas).forEach(([key, vals]) => {
+                if (key.startsWith('ma')) {
+                    series.push({name:key.toUpperCase(),type:'line',xAxisIndex:0,yAxisIndex:0,
+                        data:vals,smooth:true,symbol:'none',lineStyle:{width:1,color:t.ma[key]||t.text}});
+                }
             });
-            if (b.mb) mainSeries.push({name:'BOLL MB',type:'line',xAxisIndex:0,yAxisIndex:0,
-                data:b.mb,smooth:true,symbol:'none',lineStyle:{width:1,color:'#d2991d'}});
-        }
-
-        const volSeries = {
-            name:'成交量（手）',type:'bar',xAxisIndex:1,yAxisIndex:1,
-            data: volumes.map((v, i) => ({value: v,
-                itemStyle: {color: volumeColor(ohlc[i][1], ohlc[i][0])}})),
-        };
-
-        mainChart.setOption({
-            backgroundColor: chartBg(),
-            animation:false,
-            tooltip: {trigger:'axis',axisPointer:{type:'cross'},backgroundColor:chartBg(),
-                borderColor:chartBorder(),textStyle:{color:chartText(),fontSize:11}},
-            legend: {top:0,left:'center',textStyle:{color:chartText(),fontSize:10},data:['K线','MA5','MA10','MA20','MA60']},
-            dataZoom: [
-                {type:'inside', id:'dzInside', xAxisIndex:[0,1],
-                    start, end, minSpan:KLINE_MIN_SPAN, maxSpan:100,
-                    throttle:0,
-                    zoomOnMouseWheel:false,
-                    moveOnMouseWheel:false,
-                },
-                {type:'slider', id:'dzSlider', xAxisIndex:[0,1],
-                    start, end, minSpan:KLINE_MIN_SPAN, maxSpan:100,
-                    throttle:0,
-                    bottom:2, height:16,
-                    borderColor:chartBorder(), backgroundColor:chartBg(), textStyle:{color:chartText()}},
-            ],
-            grid: [{...KLINE_GRID,top:'6%',height:'50%'},{...KLINE_GRID,top:'62%',height:'14%'}],
-            xAxis: [{type:'category',data:dates,gridIndex:0,axisLabel:{color:chartText(),fontSize:10},axisLine:{lineStyle:{color:chartBorder()}}},
-                    {type:'category',data:dates,gridIndex:1,axisLabel:{show:false},axisLine:{lineStyle:{color:chartBorder()}}}],
-            yAxis: [{type:'value',gridIndex:0,scale:true,splitLine:{lineStyle:{color:chartGrid()}},axisLabel:{color:chartText(),fontSize:10}},
-                    {type:'value',gridIndex:1,splitLine:{lineStyle:{color:chartGrid()}},axisLabel:{color:chartText(),fontSize:10}}],
-            series: state.activeIndicators.has('vol') ? [...mainSeries, volSeries] : mainSeries,
-        }, true);
+            if (showBoll) {
+                const b = inds.boll;
+                ['up','dn'].forEach(band => {
+                    series.push({name:'BOLL '+band.toUpperCase(),type:'line',xAxisIndex:0,yAxisIndex:0,
+                        data:b[band],smooth:true,symbol:'none',lineStyle:{width:1,color:t.bollBand,type:'dashed'}});
+                });
+                if (b.mb) series.push({name:'BOLL MB',type:'line',xAxisIndex:0,yAxisIndex:0,
+                    data:b.mb,smooth:true,symbol:'none',lineStyle:{width:1,color:t.bollMid}});
+            }
+            if (showVol) {
+                series.push({name:'成交量（手）',type:'bar',xAxisIndex:1,yAxisIndex:1,
+                    data: volumes.map((v, i) => ({value: v, itemStyle: {color: volumeColor(t, ohlc[i][1], ohlc[i][0])}}))});
+            }
+            return {
+                ...chartBase(),
+                animation:false,
+                tooltip: chartTooltip(t, {trigger:'axis', axisPointer:{type:'cross'}}),
+                legend: {top:0,left:'center',itemWidth:14,itemHeight:8,textStyle:{color:t.text,fontSize:11},data:['K线','MA5','MA10','MA20','MA60']},
+                dataZoom: [
+                    {type:'inside', id:'dzInside', xAxisIndex:[0,1],
+                        start:viewport.start, end:viewport.end, minSpan:KLINE_MIN_SPAN, maxSpan:100,
+                        throttle:0,
+                        zoomOnMouseWheel:false,
+                        moveOnMouseWheel:false,
+                    },
+                    {type:'slider', id:'dzSlider', xAxisIndex:[0,1],
+                        start:viewport.start, end:viewport.end, minSpan:KLINE_MIN_SPAN, maxSpan:100,
+                        throttle:0,
+                        bottom:2, height:16,
+                        ...zoomSliderStyle(t)},
+                ],
+                grid: [{...KLINE_GRID,top:narrow ? '9%' : '6%',height:narrow ? '47%' : '50%'},{...KLINE_GRID,top:'62%',height:'22%'}],
+                xAxis: [categoryAxis(t, dates, {gridIndex:0}),
+                        categoryAxis(t, dates, {gridIndex:1, axisLabel:{show:false}})],
+                yAxis: [valueAxis(t, {gridIndex:0, scale:true, axisLabel:{color:t.text, fontSize:11, inside:narrow}}),
+                        volumeAxis(t, narrow, {gridIndex:1})],
+                series,
+            };
+        });
 
         // ── MACD ──
         if (state.activeIndicators.has('macd') && inds.macd) {
             const c = initChart('chart-indicator');
             if (c) {
                 const m = inds.macd;
-                c.setOption({
-                    backgroundColor: chartBg(),
-                    tooltip:{trigger:'axis'}, grid:{left:'8%',right:'3%',top:'8%',height:'70%'},
-                    xAxis:{type:'category',data:dates,axisLabel:{color:chartText(),fontSize:9},axisLine:{lineStyle:{color:chartBorder()}}},
-                    yAxis:{type:'value',splitLine:{lineStyle:{color:chartGrid()}},axisLabel:{color:chartText(),fontSize:9}},
+                drawChart(c, 'chart-indicator', t => ({
+                    ...chartBase(),
+                    tooltip: chartTooltip(t, {trigger:'axis'}), grid:{left:'8%',right:'3%',top:'8%',height:'70%'},
+                    xAxis: categoryAxis(t, dates),
+                    yAxis: valueAxis(t),
                     series:[
-                        {name:'DIF',type:'line',data:m.dif,smooth:false,symbol:'none',lineStyle:{width:1,color:chartText()}},
-                        {name:'DEA',type:'line',data:m.dea,smooth:false,symbol:'none',lineStyle:{width:1,color:DOWN_COLOR}},
-                        {name:'MACD',type:'bar',data:m.macd.map((v,i)=>({value:v,
-                            itemStyle:{color:v>=0?'rgba(248,81,73,0.6)':'rgba(63,185,80,0.6)'}}))},
+                        {name:'DIF',type:'line',data:m.dif,smooth:false,symbol:'none',lineStyle:{width:1,color:t.dif}},
+                        {name:'DEA',type:'line',data:m.dea,smooth:false,symbol:'none',lineStyle:{width:1,color:t.dea}},
+                        {name:'MACD',type:'bar',data:m.macd.map(v=>({value:v,
+                            itemStyle:{color:v>=0?t.upBar:t.downBar}}))},
                     ],
-                }, true);
+                }));
             }
         }
 
@@ -1113,17 +1270,18 @@ async function loadKlineChart(code, market, period) {
         if (state.activeIndicators.has('rsi') && inds.rsi) {
             const c = initChart('chart-rsi');
             if (c) {
-                c.setOption({
-                    backgroundColor: chartBg(),
-                    tooltip:{trigger:'axis'}, grid:{left:'8%',right:'3%',top:'8%',height:'70%'},
-                    xAxis:{type:'category',data:dates,axisLabel:{color:chartText(),fontSize:9},axisLine:{lineStyle:{color:chartBorder()}}},
-                    yAxis:{type:'value',min:0,max:100,splitLine:{lineStyle:{color:chartGrid()}},axisLabel:{color:chartText(),fontSize:9}},
+                drawChart(c, 'chart-rsi', t => ({
+                    ...chartBase(),
+                    tooltip: chartTooltip(t, {trigger:'axis'}), grid:{left:'8%',right:'3%',top:'8%',height:'70%'},
+                    xAxis: categoryAxis(t, dates),
+                    yAxis: valueAxis(t, {min:0, max:100}),
                     series:[
-                        {name:'RSI',type:'line',data:inds.rsi,smooth:false,symbol:'none',lineStyle:{width:1.5,color:'#a371f7'},
-                            markLine:{silent:true,data:[{yAxis:70,lineStyle:{color:DOWN_COLOR,type:'dashed'}},
-                                {yAxis:30,lineStyle:{color:UP_COLOR,type:'dashed'}}]}},
+                        {name:'RSI',type:'line',data:inds.rsi,smooth:false,symbol:'none',lineStyle:{width:1.5,color:t.rsi},
+                            markLine:{silent:true,symbol:'none',label:{color:t.text,fontSize:11},
+                                data:[{yAxis:70,lineStyle:{color:t.down,type:'dashed'}},
+                                      {yAxis:30,lineStyle:{color:t.up,type:'dashed'}}]}},
                     ],
-                }, true);
+                }));
             }
         }
 
@@ -1132,28 +1290,28 @@ async function loadKlineChart(code, market, period) {
             const c = initChart('chart-indicator2');
             if (c) {
                 const kdj = inds.kdj;
-                c.setOption({
-                    backgroundColor: chartBg(),
-                    tooltip:{trigger:'axis'}, grid:{left:'8%',right:'3%',top:'8%',height:'72%'},
-                    xAxis:{type:'category',data:dates,axisLabel:{color:chartText(),fontSize:9},axisLine:{lineStyle:{color:chartBorder()}}},
-                    yAxis:{type:'value',splitLine:{lineStyle:{color:chartGrid()}},axisLabel:{color:chartText(),fontSize:9}},
+                drawChart(c, 'chart-indicator2', t => ({
+                    ...chartBase(),
+                    tooltip: chartTooltip(t, {trigger:'axis'}), grid:{left:'8%',right:'3%',top:'8%',height:'72%'},
+                    xAxis: categoryAxis(t, dates),
+                    yAxis: valueAxis(t),
                     series:[
-                        {name:'K',type:'line',data:kdj.k,smooth:false,symbol:'none',lineStyle:{width:1,color:UP_COLOR}},
-                        {name:'D',type:'line',data:kdj.d,smooth:false,symbol:'none',lineStyle:{width:1,color:DOWN_COLOR}},
-                        {name:'J',type:'line',data:kdj.j,smooth:false,symbol:'none',lineStyle:{width:1,color:'#a371f7'}},
+                        {name:'K',type:'line',data:kdj.k,smooth:false,symbol:'none',lineStyle:{width:1,color:t.k}},
+                        {name:'D',type:'line',data:kdj.d,smooth:false,symbol:'none',lineStyle:{width:1,color:t.d}},
+                        {name:'J',type:'line',data:kdj.j,smooth:false,symbol:'none',lineStyle:{width:1,color:t.j}},
                     ],
-                }, true);
+                }));
             }
         }
 
         // Clear unused indicator areas
         if (!state.activeIndicators.has('macd') && !state.activeIndicators.has('rsi')) {
             const c = state.chartInstances['chart-indicator'];
-            if (c && !c.isDisposed()) c.clear();
+            if (c && !c.isDisposed()) { c.clear(); delete state.chartRenderers['chart-indicator']; }
         }
         if (!state.activeIndicators.has('kdj')) {
             const c = state.chartInstances['chart-indicator2'];
-            if (c && !c.isDisposed()) c.clear();
+            if (c && !c.isDisposed()) { c.clear(); delete state.chartRenderers['chart-indicator2']; }
         }
 
         mainChart.resize();
@@ -1163,7 +1321,7 @@ async function loadKlineChart(code, market, period) {
         if (mainChart.isDisposed()) return;
         $('#chart-status').innerHTML = dataState('K线行情暂不可用', 'chart');
         mainChart.hideLoading();
-        mainChart.setOption({title:{text:'K线数据加载失败',subtext:'请稍后重试',left:'center',top:'center',textStyle:{color:chartText(),fontSize:14}}},true);
+        drawChart(mainChart, 'chart-main', t => chartMessage(t, 'K线数据加载失败', '请稍后重试'));
         console.error('Kline error:', e);
     }
 }
@@ -1179,7 +1337,7 @@ function renderTopics(container, topics) {
     if (!topics.length) { container.innerHTML = dataState('暂未取得热门话题，稍后会自动重试'); return; }
     container.innerHTML = topics.map((t, index) => {
         const change = t.change_pct == null ? NaN : Number(t.change_pct);
-        return `<button class="ht-tag" data-topic="${escapeHTML(t.name)}"><span class="topic-rank">${String(index+1).padStart(2,'0')}</span><span class="topic-name">${escapeHTML(t.name)}<span class="topic-sub">${t.kind === 'board' ? (t.amount == null ? '板块成交额暂不可用' : `板块成交 ${formatAmt(t.amount)}`) : `${t.mentions} 条资讯提及`}</span></span><span class="topic-change ${Number.isFinite(change) ? colorCls(change) === 'up' ? 'st-change-up' : change < 0 ? 'st-change-down' : '' : ''}">${Number.isFinite(change) ? `${colorSign(change)}${change.toFixed(2)}%` : '↗'}</span></button>`;
+        return `<button type="button" class="ht-tag" data-topic="${escapeHTML(t.name)}"><span class="topic-rank">${index + 1}</span><span class="topic-name">${escapeHTML(t.name)}<span class="topic-sub">${t.kind === 'board' ? (t.amount == null ? '板块成交额暂不可用' : `板块成交 ${formatAmt(t.amount)}`) : `${t.mentions} 条资讯提及`}</span></span><span class="topic-change ${Number.isFinite(change) ? colorCls(change) === 'up' ? 'st-change-up' : change < 0 ? 'st-change-down' : '' : ''}">${Number.isFinite(change) ? `${colorSign(change)}${change.toFixed(2)}%` : '↗'}</span></button>`;
     }).join('');
     container.querySelectorAll('[data-topic]').forEach(button => button.addEventListener('click', () => switchToDiscover(button.dataset.topic)));
 }
@@ -1476,8 +1634,8 @@ async function loadDiscoverDefault() {
             stocksBody.innerHTML = stocks.map(s => {
                 const chgCls = s.change_pct > 0 ? 'st-change-up' : s.change_pct < 0 ? 'st-change-down' : '';
                 return `<tr data-code="${s.code}" data-name="${escapeHTML(s.name)}" data-market="${stockMarket(s.code)}">
-                    <td style="color:var(--tx3)">${s.code}</td>
-                    <td style="font-weight:500">${escapeHTML(s.name)}</td>
+                    <td class="cell-code">${s.code}</td>
+                    <td class="cell-name">${escapeHTML(s.name)}</td>
                     <td>${s.price>0?s.price.toFixed(2):'--'}</td>
                     <td class="${chgCls}">${formatPercent(s.change_pct)}</td>
                     <td>${formatVol(s.volume)}</td>
@@ -1518,7 +1676,7 @@ function setTopicLoading(loading) {
     const button = $('#topic-search-btn');
     button.disabled = loading;
     button.setAttribute('aria-busy', String(loading));
-    button.textContent = loading ? '匹配中' : '探索话题 ↗';
+    button.textContent = loading ? '搜索中' : '搜索话题';
 }
 
 async function searchTopic() {
@@ -1576,11 +1734,11 @@ async function searchTopic() {
                 const chgCls = s.change_pct > 0 ? 'st-change-up' : s.change_pct < 0 ? 'st-change-down' : '';
                 const relPct = Math.min(100, Math.round((s.relevance||0)*100));
                 return `<tr data-code="${s.code}" data-name="${escapeHTML(s.name)}" data-market="${stockMarket(s.code)}">
-                    <td style="color:var(--tx3)">${s.code}</td>
-                    <td style="font-weight:500">${escapeHTML(s.name)}</td>
+                    <td class="cell-code">${s.code}</td>
+                    <td class="cell-name">${escapeHTML(s.name)}</td>
                     <td>${s.price>0?s.price.toFixed(2):'--'}</td>
                     <td class="${chgCls}">${formatPercent(s.change_pct)}</td>
-                    <td style="color:var(--purple);font-size:.8rem">${escapeHTML(s.matched_via||'--')}</td>
+                    <td class="cell-via">${escapeHTML(s.matched_via||'--')}</td>
                     <td><span class="relevance-bar" style="width:${Math.max(3,relPct/2)}px"></span>${relPct}%</td>
                 </tr>`;
             }).join('');
@@ -1595,7 +1753,7 @@ async function searchTopic() {
 
         const allNews = [...(data.em_news||[]), ...(data.web_news||[])];
         $('#topic-news-status').textContent = data.news_status === 'fallback'
-            ? (data.news_primary_status === 'unavailable' ? '东方财富资讯暂不可用 · 以下为备用来源' : '以下为补充来源')
+            ? (data.news_primary_status === 'unavailable' ? '资讯搜索暂不可用 · 以下为新浪快讯里的相关内容' : '以下为新浪快讯里的相关内容')
             : '';
         if (allNews.length) {
             $('#topic-news-list').innerHTML = allNews.map(n =>
@@ -2450,8 +2608,10 @@ function startAutoRefresh() {
 
 document.addEventListener('DOMContentLoaded', async () => {
     loadTheme();
-    updateMarketTime();
     loadDensity();
+    initTabThumb();
+    // 先让空的交易日轨道画出来，再填到当前时间：页面打开时只有这一处动画
+    requestAnimationFrame(() => requestAnimationFrame(updateMarketTime));
     loadWatchlist();
     initNavigation();
     loadIndexQuotes();
