@@ -3,143 +3,166 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="color-scheme" content="dark light">
-<meta name="description" content="股探，一站式观察 A 股行情、市场热点与个股走势。">
-<title>股探 · 市场观察工作台</title>
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f5f5f7">
+<meta name="description" content="股探：观察 A 股行情、市场热点与个股走势。">
+<title>股探：A 股市场观察</title>
+<script>
+/* 首帧前定好深浅色：用户手动选过就用选过的，没选过就跟随系统 */
+(function () {
+    var root = document.documentElement, theme = null, density = null;
+    try { theme = localStorage.getItem('theme'); density = localStorage.getItem('density'); } catch (e) {}
+    if (theme !== 'light' && theme !== 'dark') {
+        theme = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+    root.setAttribute('data-theme', theme);
+    if (density === 'compact' || density === 'normal' || density === 'relaxed') root.setAttribute('data-density', density);
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', theme === 'dark' ? '#000000' : '#f5f5f7');
+})();
+</script>
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/css/style.css">
 <script defer src="/static/vendor/echarts.min.js"></script>
 </head>
 <body>
 <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+<symbol id="i-brand" viewBox="0 0 24 24"><path d="M4.5 16.5 9.5 11l3.5 3 6.5-8M15 6h4.5v4.5"/></symbol>
 <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 17 9 12l4 3 7-9M15 6h5v5M4 4v16h16"/></symbol>
 <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></symbol>
 <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M5.5 8a7 7 0 0 1 12-3L20 8M4 16l2.5 3a7 7 0 0 0 12-3"/></symbol>
 <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5ZM20 2v4M18 4h4"/></symbol>
 <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z"/></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></symbol>
+<symbol id="i-density-compact" viewBox="0 0 24 24"><path d="M5 8.5h14M5 12h14M5 15.5h14"/></symbol>
+<symbol id="i-density-normal" viewBox="0 0 24 24"><path d="M5 6.5h14M5 12h14M5 17.5h14"/></symbol>
+<symbol id="i-density-relaxed" viewBox="0 0 24 24"><path d="M5 4.5h14M5 12h14M5 19.5h14"/></symbol>
+<symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5 17.5 17.5M17.5 6.5 6.5 17.5"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
 </defs></svg>
-<a class="skip-link" href="#main-content">跳转到主要内容</a>
+<a class="skip-link" href="#main-content">跳到主要内容</a>
 
-<!-- ═══════════ 顶部导航条 ═══════════ -->
+<!-- 顶部导航（毛玻璃，吸顶） -->
 <header class="top-bar">
     <div class="top-bar-inner">
-        <button class="logo" title="返回首页" aria-label="股探首页"><span class="brand-mark"><svg><use href="#i-chart"/></svg></span><span>股探<span class="brand-en">STOCK EXPLORER</span></span></button>
+        <button class="logo" type="button" title="回到市场概览" aria-label="股探，回到市场概览"><span class="brand-mark"><svg aria-hidden="true"><use href="#i-brand"/></svg></span><span class="brand-name">股探</span></button>
         <nav class="main-tabs" aria-label="主要导航">
-            <button class="mtab active" data-view="market">市场概览</button>
-            <button class="mtab" data-view="discover">热点发现</button>
-            <button class="mtab" data-view="picks">回测选股</button>
-            <button class="mtab" data-view="stock-detail" id="tab-stock-detail">个股研究</button>
+            <button class="mtab active" type="button" data-view="market">市场概览</button>
+            <button class="mtab" type="button" data-view="discover">热点发现</button>
+            <button class="mtab" type="button" data-view="picks">回测选股</button>
+            <button class="mtab" type="button" data-view="stock-detail" id="tab-stock-detail">个股研究</button>
         </nav>
-        <div class="global-search search-box">
-            <svg class="icon"><use href="#i-search"/></svg>
-            <input id="global-stock-search" placeholder="搜索股票 / 代码" aria-label="搜索股票" autocomplete="off">
-            <kbd>/</kbd><div id="global-stock-suggestions" class="suggestions"></div>
+        <div class="global-search">
+            <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+            <input id="global-stock-search" type="text" placeholder="搜索股票或代码" aria-label="搜索股票" autocomplete="off" enterkeyhint="search">
+            <kbd aria-hidden="true">/</kbd>
+            <div id="global-stock-suggestions" class="suggestions"></div>
         </div>
         <div class="top-actions">
-            <button class="icon-btn" id="btn-density-toggle" title="切换显示间距" aria-label="切换显示间距">≡</button>
-            <button class="icon-btn" id="btn-theme-toggle" title="切换深浅色主题" aria-label="切换深浅色主题">◐</button>
-            <button class="icon-btn" id="btn-refresh" title="刷新数据" aria-label="刷新数据"><svg class="icon"><use href="#i-refresh"/></svg></button>
+            <button class="icon-btn" id="btn-density-toggle" type="button" title="切换显示间距" aria-label="切换显示间距"><svg class="icon" aria-hidden="true"><use href="#i-density-normal"/></svg></button>
+            <button class="icon-btn" id="btn-theme-toggle" type="button" title="切换深浅色" aria-label="切换深浅色"><svg class="icon" aria-hidden="true"><use href="#i-moon"/></svg></button>
+            <button class="icon-btn" id="btn-refresh" type="button" title="刷新行情和热点" aria-label="刷新行情和热点"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
         </div>
     </div>
 </header>
 <div id="action-feedback" class="action-feedback" role="status"></div>
-<!-- ═══════════ 自选股横向条 ═══════════ -->
-<div id="wl-strip" class="wl-strip">
-    <div class="wl-strip-header">
-        <span class="wl-strip-title"><svg class="icon"><use href="#i-star"/></svg> 自选观察</span>
-        <div class="wl-strip-search-wrapper">
-            <input type="text" id="wl-strip-add-input" class="wl-strip-search" aria-label="添加自选股票"
-                   placeholder="添加代码/名称..." autocomplete="off">
-            <div id="wl-strip-suggestions" class="suggestions wl-strip-suggestions"></div>
-        </div>
-        <span id="wl-strip-count" class="wl-strip-count">0</span>
-        <button class="text-btn" id="btn-clear-watchlist-strip" disabled>清空</button>
+
+<!-- 自选股（像 Safari 的个人收藏栏，所有页面都在） -->
+<section id="wl-strip" class="wl-strip" aria-label="自选股">
+    <span class="wl-strip-title"><svg class="icon" aria-hidden="true"><use href="#i-star"/></svg>自选<span id="wl-strip-count" class="wl-strip-count">0</span></span>
+    <div class="wl-strip-search-wrapper">
+        <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>
+        <input type="text" id="wl-strip-add-input" class="wl-strip-search" aria-label="添加自选股票" placeholder="添加代码或名称" autocomplete="off" enterkeyhint="done">
+        <div id="wl-strip-suggestions" class="suggestions wl-strip-suggestions"></div>
     </div>
     <div id="wl-strip-items" class="wl-strip-items">
-        <span class="wl-strip-empty">添加第一只自选股，关注它的每一次变化</span>
+        <span class="wl-strip-empty">还没有自选股，输入代码或名称即可添加。</span>
     </div>
-</div>
+    <button class="text-btn wl-strip-clear" id="btn-clear-watchlist-strip" type="button" disabled>清空</button>
+</section>
 
-<!-- ═══════════ 主体布局 ═══════════ -->
+<!-- 主体：左边内容，右边活跃个股 -->
 <div class="app-layout">
 
-    <!-- 左侧边栏：热门人气股 -->
-    <aside class="sidebar" id="sidebar">
-        <div class="sidebar-header">
-            <div><span class="eyebrow">MARKET ACTIVITY</span><h3>活跃个股</h3></div><span class="small-badge">成交量排行</span>
-        </div>
-        <div id="popular-stocks" class="popular-stocks">
-            <div class="watchlist-empty">加载中...</div>
-        </div>
-        <div class="sidebar-footer">
-            <span id="popular-stocks-count">0</span> 只活跃
-            <button class="text-btn" id="btn-refresh-popular">刷新</button>
-        </div>
-    </aside>
-
-    <!-- 右侧主区域 -->
     <main class="main-content" id="main-content">
 
-        <!-- ═══════════ 大盘视图 ═══════════ -->
+        <!-- 市场概览 -->
         <div id="view-market" class="view active">
-            <section class="overview-heading">
-                <div><span class="eyebrow">YOUR DAILY MARKET PERSPECTIVE</span><h2>市场脉搏<span class="heading-dot">.</span></h2><p>看清市场动向，发现值得关注的线索。</p></div>
-                <div class="session-box"><span id="market-time" class="market-time">时段参考 · 北京时间</span><span id="market-date"></span></div>
-            </section>
-            <div class="section-heading"><h3>核心指数</h3><span id="index-update" class="muted">正在连接行情源…</span></div>
-            <div class="index-cards" id="index-cards" aria-live="polite">
-                {% for i in range(8) %}<div class="idx-card skeleton-card"><i></i><i></i><i></i></div>{% endfor %}
-            </div>
-
-            <!-- 选中指数的成分股 -->
-            <div id="constituents-panel" class="constituents-panel hidden">
-                <div class="panel-header">
-                    <h3 id="constituents-title">成分股</h3>
-                    <button class="close-btn" id="btn-close-constituents" aria-label="关闭成分股">✕</button>
+            <header class="page-head">
+                <h1 class="page-title">市场概览</h1>
+                <div class="session" id="session">
+                    <p class="session-status"><span id="market-time" class="market-time">正在读取交易时段</span><span id="market-date" class="market-date"></span></p>
+                    <div class="session-track" aria-hidden="true">
+                        <span class="session-seg"><i id="session-am"></i></span>
+                        <span class="session-seg"><i id="session-pm"></i></span>
+                    </div>
+                    <div class="session-scale" aria-hidden="true">
+                        <span><b>9:30</b><b>上午盘</b><b>11:30</b></span>
+                        <span><b>13:00</b><b>下午盘</b><b>15:00</b></span>
+                    </div>
                 </div>
-                <p id="constituents-meta" class="panel-footnote" aria-live="polite"></p>
+            </header>
+
+            <section class="section" aria-labelledby="indices-title">
+                <div class="section-heading"><h2 id="indices-title">核心指数</h2><span id="index-update" class="muted">正在连接行情源…</span></div>
+                <div class="index-cards" id="index-cards" aria-live="polite">
+                    {% for i in range(8) %}<div class="idx-card skeleton-card" aria-hidden="true"><i></i><i></i><i></i></div>{% endfor %}
+                </div>
+            </section>
+
+            <!-- 点指数卡后出现：成分股 -->
+            <section id="constituents-panel" class="constituents-panel card hidden" aria-labelledby="constituents-title">
+                <div class="panel-header">
+                    <h2 id="constituents-title">成分股</h2>
+                    <button class="close-btn" id="btn-close-constituents" type="button" aria-label="关闭成分股"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+                </div>
+                <p id="constituents-meta" class="panel-meta" aria-live="polite"></p>
                 <div class="stock-table-wrap">
                     <table class="stock-table">
                         <thead><tr>
-                            <th>代码</th><th>名称</th><th>最新价</th><th><button type="button" class="sort-button" data-index-sort="change_pct">涨跌幅 ↕</button></th>
-                            <th>成交量</th><th><button type="button" class="sort-button" data-index-sort="market_cap">总市值 ↕</button></th>
+                            <th>代码</th><th>名称</th><th>最新价</th><th><button type="button" class="sort-button" data-index-sort="change_pct">涨跌幅</button></th>
+                            <th>成交量</th><th><button type="button" class="sort-button" data-index-sort="market_cap">总市值</button></th>
                         </tr></thead>
                         <tbody id="constituents-body"></tbody>
                     </table>
                 </div>
-            </div>
+            </section>
 
             <div class="market-intelligence">
-                <section class="news-panel surface">
-                    <div class="section-heading"><div><span class="eyebrow">THE MARKET BRIEF</span><h3>市场快讯</h3></div><span class="live-label"><i></i> 自动更新</span></div>
+                <section class="news-panel card" aria-labelledby="news-title">
+                    <div class="section-heading"><h2 id="news-title">市场快讯</h2><span class="live-label"><i></i>自动更新</span></div>
                     <div id="hot-news" class="news-grid" aria-live="polite"><div class="data-state">正在获取市场资讯…</div></div>
-                    <div class="panel-footnote">聚合公开财经资讯 · 点击标题阅读原文</div>
+                    <div class="panel-footnote">聚合公开财经资讯，点击标题阅读原文。</div>
                 </section>
-                <section class="topics-panel surface">
-                    <div class="section-heading"><div><span class="eyebrow">TRENDING NOW</span><h3>热点雷达</h3></div><button class="icon-btn" id="btn-refresh-topics" title="更新热门话题" aria-label="更新热门话题"><svg class="icon"><use href="#i-refresh"/></svg></button></div>
-                    <p class="panel-description">从板块动向中，捕捉市场焦点</p>
-                    <div id="hot-topics" class="hot-topics" aria-live="polite"><div class="data-state">正在发现热门话题…</div></div>
-                    <div class="panel-footnote" id="topics-update">每 5 分钟自动抓取</div>
+                <section class="topics-panel card" aria-labelledby="topics-title">
+                    <div class="section-heading"><h2 id="topics-title">热门话题</h2><button class="icon-btn" id="btn-refresh-topics" type="button" title="更新热门话题" aria-label="更新热门话题"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button></div>
+                    <p class="panel-description">点一个话题，查看相关的概念、股票和资讯。</p>
+                    <div id="hot-topics" class="hot-topics" aria-live="polite"><div class="data-state">正在读取热门话题…</div></div>
+                    <div class="panel-footnote" id="topics-update">每 5 分钟自动更新</div>
                 </section>
             </div>
         </div>
 
-        <!-- ═══════════ 掘金视图 ═══════════ -->
+        <!-- 热点发现 -->
         <div id="view-discover" class="view">
-            <div class="view-heading"><span class="eyebrow">CONNECT THE DOTS</span><h2>发现市场线索<span class="heading-dot">.</span></h2><p>一个话题，连接相关概念、公司与资讯。</p></div>
+            <header class="page-head">
+                <h1 class="page-title">热点发现</h1>
+                <p class="page-sub">输入一个话题，找到相关的概念、公司和资讯。</p>
+            </header>
             <div class="search-box topic-search-box">
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
                 <input type="text" id="topic-search-input" aria-label="搜索市场话题" class="search-input"
-                       placeholder="输入话题，如：固态电池 / 低空经济 / 机器人概念..."
-                       autocomplete="off">
-                <button id="topic-search-btn" class="search-btn">探索话题 ↗</button>
+                       placeholder="输入话题，例如固态电池、低空经济、机器人" autocomplete="off" enterkeyhint="search">
+                <button id="topic-search-btn" class="search-btn" type="button">搜索话题</button>
             </div>
             <p id="topic-action-status" class="research-status" role="status"></p>
 
-            <!-- 默认推荐内容 -->
-            <div id="discover-default" class="discover-default">
-                <h3 class="section-title">市场热门话题</h3>
+            <!-- 没有搜索时的推荐内容 -->
+            <div id="discover-default" class="discover-default card">
+                <h2 class="section-title">热门话题</h2>
                 <div id="discover-hot-topics" class="hot-topics"></div>
-                <h3 class="section-title hot-section-gap">活跃个股</h3>
+                <h2 class="section-title hot-section-gap">活跃个股</h2>
                 <div class="stock-table-wrap">
                     <table class="stock-table">
                         <thead><tr><th>代码</th><th>名称</th><th>最新价</th><th>涨跌幅</th><th>成交量</th></tr></thead>
@@ -150,10 +173,10 @@
 
             <div id="topic-source-status" class="panel-footnote hidden" aria-live="polite"></div>
             <div id="topic-concepts" class="topic-concepts hidden"></div>
-            <div id="topic-stocks-section" class="topic-section hidden">
+            <section id="topic-stocks-section" class="topic-section card hidden" aria-labelledby="topic-stocks-title">
                 <div class="section-heading topic-stocks-heading">
-                    <h3 class="section-title">相关股票 <span id="topic-stocks-count"></span></h3>
-                    <button class="research-chip" type="button" id="btn-topic-backtest">对这些股票回测选股 →</button>
+                    <h2 class="section-title" id="topic-stocks-title">相关股票 <span id="topic-stocks-count" class="section-count"></span></h2>
+                    <button class="research-chip" type="button" id="btn-topic-backtest">回测这些股票</button>
                 </div>
                 <div class="stock-table-wrap">
                     <table class="stock-table">
@@ -161,25 +184,25 @@
                         <tbody id="topic-stocks-body"></tbody>
                     </table>
                 </div>
-            </div>
-            <div id="topic-news-section" class="topic-section hidden">
-                <h3 class="section-title">相关资讯</h3>
-                <p id="topic-news-status" class="panel-footnote"></p>
+            </section>
+            <section id="topic-news-section" class="topic-section card hidden" aria-labelledby="topic-news-title">
+                <h2 class="section-title" id="topic-news-title">相关资讯</h2>
+                <p id="topic-news-status" class="panel-meta"></p>
                 <div id="topic-news-list" class="news-list"></div>
-            </div>
-            <div id="topic-empty" class="empty-state hidden">
-                <div class="empty-icon">🔍</div><p>未找到相关结果</p>
-                <p class="empty-hint">试试其他关键词</p>
-            </div>
-            <div id="topic-loading" class="loading hidden"><div class="spinner"></div><p>正在匹配...</p></div>
+            </section>
+            <div id="topic-empty" class="empty-state hidden"><p>没有找到相关结果，换个关键词试试。</p></div>
+            <div id="topic-loading" class="loading hidden"><div class="spinner"></div><p>正在匹配话题…</p></div>
         </div>
 
-        <!-- ═══════════ 回测选股视图 ═══════════ -->
+        <!-- 回测选股 -->
         <div id="view-picks" class="view">
-            <div class="view-heading"><span class="eyebrow">BACKTEST PICKS</span><h2>回测选股<span class="heading-dot">.</span></h2><p>查看稳健派的月度候选股，或用历史行情检验热点话题的买卖规则。</p></div>
-            <section id="steady-pool" class="surface steady-panel" aria-labelledby="steady-pool-title">
+            <header class="page-head">
+                <h1 class="page-title">回测选股</h1>
+                <p class="page-sub">查看稳健派的月度候选股，或用历史行情检验热点话题的买卖规则。</p>
+            </header>
+            <section id="steady-pool" class="card steady-panel" aria-labelledby="steady-pool-title">
                 <div class="section-heading">
-                    <div><span class="eyebrow">DIVIDEND &amp; LOW VOLATILITY</span><h3 id="steady-pool-title">稳健派 · 红利低波</h3></div>
+                    <h2 id="steady-pool-title">稳健派：红利低波</h2>
                     <span class="small-badge" id="steady-pool-badge">月度候选</span>
                 </div>
                 <p class="research-help">筛选连续现金分红、成交活跃的股票，在股息率较高的一半中选出波动最低的 50 只。点开个股可查看 55 日突破交易计划。</p>
@@ -194,9 +217,12 @@
                     </div>
                 </details>
             </section>
+
+            <h2 class="block-title">按话题回测</h2>
             <form id="picks-form" class="search-box topic-search-box">
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
                 <input type="text" id="picks-topic-input" class="search-input" aria-label="回测话题"
-                       placeholder="输入话题，如：固态电池；留空则使用当前热点话题" autocomplete="off">
+                       placeholder="输入话题，例如固态电池；留空则回测当前热点" autocomplete="off" enterkeyhint="go">
                 <button id="picks-submit" class="search-btn picks-submit" type="submit" aria-controls="picks-results">
                     <span class="picks-submit-spinner" aria-hidden="true"></span>
                     <span id="picks-submit-label">开始回测</span>
@@ -204,26 +230,30 @@
             </form>
             <div id="picks-status" class="research-status" role="status"></div>
             <div class="picks-controls">
-                <div class="research-presets" role="group" aria-label="买卖规则">
+                <div class="control">
                     <span class="picks-label">规则</span>
-                    <button class="research-chip" type="button" data-picks-strategy="ma_cross" aria-pressed="true">双均线</button>
-                    <button class="research-chip" type="button" data-picks-strategy="momentum" aria-pressed="false">动量趋势</button>
+                    <div class="research-presets segmented" role="group" aria-label="买卖规则">
+                        <button class="research-chip" type="button" data-picks-strategy="ma_cross" aria-pressed="true">双均线</button>
+                        <button class="research-chip" type="button" data-picks-strategy="momentum" aria-pressed="false">动量趋势</button>
+                    </div>
                 </div>
-                <div class="research-presets" role="group" aria-label="回测区间">
+                <div class="control">
                     <span class="picks-label">区间</span>
-                    <button class="research-chip" type="button" data-picks-window="half" aria-pressed="false">近半年</button>
-                    <button class="research-chip" type="button" data-picks-window="year" aria-pressed="true">近一年</button>
-                    <button class="research-chip" type="button" data-picks-window="two_years" aria-pressed="false">近两年</button>
+                    <div class="research-presets segmented" role="group" aria-label="回测区间">
+                        <button class="research-chip" type="button" data-picks-window="half" aria-pressed="false">近半年</button>
+                        <button class="research-chip" type="button" data-picks-window="year" aria-pressed="true">近一年</button>
+                        <button class="research-chip" type="button" data-picks-window="two_years" aria-pressed="false">近两年</button>
+                    </div>
                 </div>
-                <div class="research-presets">
+                <div class="research-presets picks-toggles">
                     <button class="research-chip" type="button" id="picks-picked-only" aria-pressed="false">只看入选</button>
                     <button class="research-chip" type="button" id="picks-use-hot">改用当前热点</button>
                 </div>
             </div>
             <p id="picks-rule" class="research-help"></p>
-            <section id="holdings-panel" class="surface holdings-panel" aria-labelledby="holdings-title">
+            <section id="holdings-panel" class="card holdings-panel" aria-labelledby="holdings-title">
                 <div class="section-heading">
-                    <div><span class="eyebrow">MY HOLDINGS</span><h3 id="holdings-title">我的持仓</h3></div>
+                    <h2 id="holdings-title">我的持仓</h2>
                     <span id="holdings-count" class="small-badge">读取中</span>
                 </div>
                 <p class="research-help">记下自己买入的股票，按上面选的规则给出建议：已持有的显示「继续持有」或「建议卖出」，没持有的股票在下方排名里显示「建议买入」或「观望」。</p>
@@ -241,13 +271,13 @@
                 <div id="holdings-list"></div>
                 <p class="panel-footnote">记录只保存在这台电脑的 data/holdings.json，卖出后删除对应记录即可。盈亏按现价和买入价计算，不含分红和手续费。建议来自规则信号，仅供参考，不构成投资建议。</p>
             </section>
-            <div id="picks-loading" class="loading hidden"><div class="spinner"></div><p>正在获取历史行情并回测，约需 10–30 秒…</p></div>
-            <section id="picks-results" class="hidden" aria-label="回测结果" tabindex="-1">
+            <div id="picks-loading" class="loading hidden"><div class="spinner"></div><p>正在获取历史行情并回测，大约需要 10 到 30 秒…</p></div>
+            <section id="picks-results" class="card picks-results hidden" aria-label="回测结果" tabindex="-1">
                 <div id="picks-topics" class="topic-concepts"></div>
                 <p id="picks-summary" class="picks-summary"></p>
                 <div class="stock-table-wrap">
                     <table class="stock-table picks-table">
-                        <thead><tr><th>排名</th><th>股票</th><th>所属话题</th><th>策略收益</th><th>持有不动</th><th>超额收益</th><th>最大回撤</th><th>交易次数 · 胜率</th><th>操作建议</th></tr></thead>
+                        <thead><tr><th>排名</th><th>股票</th><th>所属话题</th><th>策略收益</th><th>持有不动</th><th>超额收益</th><th>最大回撤</th><th>交易次数和胜率</th><th>操作建议</th></tr></thead>
                         <tbody id="picks-body"></tbody>
                     </table>
                 </div>
@@ -255,67 +285,57 @@
             </section>
         </div>
 
-        <!-- ═══════════ 个股详情视图 ═══════════ -->
+        <!-- 个股研究 -->
         <div id="view-stock-detail" class="view">
 
             <!-- 个股信息头 -->
-            <div id="stock-detail-header" class="stock-detail-header hidden">
-                <div class="sdh-left">
-                    <h2 id="sdh-name">--</h2>
-                    <span id="sdh-code" class="sdh-code">--</span>
-                    <button class="watchlist-star" id="btn-watchlist-star" title="添加/移除自选">☆</button>
-                    <button class="research-jump" id="btn-open-research" type="button">公司研究 ↓</button>
+            <div id="stock-detail-header" class="stock-detail-header card hidden">
+                <div class="sdh-top">
+                    <div class="sdh-left">
+                        <h1 id="sdh-name" class="sdh-name">--</h1>
+                        <span id="sdh-code" class="sdh-code">--</span>
+                        <button class="watchlist-star" id="btn-watchlist-star" type="button" title="加入自选" aria-label="加入自选"><svg class="icon" aria-hidden="true"><use href="#i-star"/></svg></button>
+                    </div>
+                    <button class="research-jump" id="btn-open-research" type="button">查看公司研究</button>
                 </div>
                 <div class="sdh-right">
                     <span id="sdh-price" class="sdh-price">--</span>
                     <span id="sdh-change" class="sdh-change">--</span>
                 </div>
-                <div class="sdh-grid">
-                    <span><label>开盘</label><b id="sdh-open">--</b></span>
-                    <span><label>最高</label><b id="sdh-high">--</b></span>
-                    <span><label>最低</label><b id="sdh-low">--</b></span>
-                    <span><label>昨收</label><b id="sdh-preclose">--</b></span>
-                    <span><label>成交量</label><b id="sdh-volume">--</b></span>
-                    <span><label>成交额</label><b id="sdh-amount">--</b></span>
-                    <span><label>换手率</label><b id="sdh-turnover">--</b></span>
-                    <span><label>振幅</label><b id="sdh-amplitude">--</b></span>
-                    <span><label>总市值</label><b id="sdh-market-cap">--</b></span>
-                    <span><label>动态市盈率</label><b id="sdh-pe">--</b></span>
-                </div>
+                <dl class="sdh-grid">
+                    <div><dt>开盘</dt><dd id="sdh-open">--</dd></div>
+                    <div><dt>最高</dt><dd id="sdh-high">--</dd></div>
+                    <div><dt>最低</dt><dd id="sdh-low">--</dd></div>
+                    <div><dt>昨收</dt><dd id="sdh-preclose">--</dd></div>
+                    <div><dt>成交量</dt><dd id="sdh-volume">--</dd></div>
+                    <div><dt>成交额</dt><dd id="sdh-amount">--</dd></div>
+                    <div><dt>换手率</dt><dd id="sdh-turnover">--</dd></div>
+                    <div><dt>振幅</dt><dd id="sdh-amplitude">--</dd></div>
+                    <div><dt>总市值</dt><dd id="sdh-market-cap">--</dd></div>
+                    <div><dt>动态市盈率</dt><dd id="sdh-pe">--</dd></div>
+                </dl>
                 <div id="stock-quote-status" class="panel-footnote" aria-live="polite"></div>
             </div>
 
-            <section id="stock-commentary" class="stock-commentary surface hidden" aria-live="polite">
-                <div class="section-heading"><h3><svg class="icon"><use href="#i-spark"/></svg> <span id="commentary-title">个股短评</span></h3><span id="commentary-mode" class="small-badge">分析中</span></div>
-                <div id="commentary-body" class="commentary-body">正在分析行情与近期走势…</div>
-                <div class="commentary-footer"><span id="commentary-meta"></span><span>仅供研究参考</span></div>
-            </section>
-            <section id="stock-steady" class="surface steady-panel hidden" aria-labelledby="stock-steady-title">
-                <div class="section-heading">
-                    <div><span class="eyebrow">DIVIDEND &amp; LOW VOLATILITY</span><h3 id="stock-steady-title">稳健派分析</h3></div>
-                    <span id="stock-steady-badge" class="small-badge">分析中</span>
+            <!-- 图表：周期切换和指标开关在卡片顶部 -->
+            <div id="chart-wrap" class="chart-wrap card hidden">
+                <div id="chart-period-tabs" class="chart-period-tabs hidden">
+                    <div class="segmented" role="group" aria-label="图表周期">
+                        <button class="cptab active" type="button" data-period="intraday">分时</button>
+                        <button class="cptab" type="button" data-period="daily">日K</button>
+                        <button class="cptab" type="button" data-period="weekly">周K</button>
+                        <button class="cptab" type="button" data-period="monthly">月K</button>
+                    </div>
+                    <div class="ind-group" role="group" aria-label="技术指标">
+                        <button class="ind-toggle" type="button" data-ind="macd" title="MACD 指标">MACD</button>
+                        <button class="ind-toggle" type="button" data-ind="rsi" title="RSI 指标">RSI</button>
+                        <button class="ind-toggle" type="button" data-ind="kdj" title="KDJ 指标">KDJ</button>
+                        <button class="ind-toggle" type="button" data-ind="boll" title="布林带">BOLL</button>
+                        <button class="ind-toggle" type="button" data-ind="vol" title="成交量">VOL</button>
+                    </div>
                 </div>
-                <p id="stock-steady-status" class="research-status" role="status"></p>
-                <div id="stock-steady-body"></div>
-            </section>
-            <!-- 图表周期切换 -->
-            <div id="chart-period-tabs" class="chart-period-tabs hidden">
-                <button class="cptab active" data-period="intraday">分时</button>
-                <button class="cptab" data-period="daily">日K</button>
-                <button class="cptab" data-period="weekly">周K</button>
-                <button class="cptab" data-period="monthly">月K</button>
-                <span class="cptab-sep">|</span>
-                <button class="ind-toggle" data-ind="macd" title="MACD">MACD</button>
-                <button class="ind-toggle" data-ind="rsi" title="RSI">RSI</button>
-                <button class="ind-toggle" data-ind="kdj" title="KDJ">KDJ</button>
-                <button class="ind-toggle" data-ind="boll" title="BOLL">BOLL</button>
-                <button class="ind-toggle" data-ind="vol" title="量能">VOL</button>
-            </div>
-
-            <!-- 图表区域 -->
-            <div id="chart-wrap" class="chart-wrap hidden">
-                <div id="chart-status" class="panel-footnote" aria-live="polite"></div>
-                <p id="kline-gesture-hint" class="panel-footnote hidden">触控板：双指横滑平移 · 捏合缩放 · 竖滑浏览页面</p>
+                <div id="chart-status" class="chart-note" aria-live="polite"></div>
+                <p id="kline-gesture-hint" class="chart-note hidden">触控板双指横滑可平移，捏合可缩放，竖滑浏览页面。</p>
                 <div id="chart-scroll">
                     <div class="chart-track">
                         <div class="chart-viewport">
@@ -328,13 +348,27 @@
                 <div class="chart-indicator" id="chart-rsi"></div>
             </div>
 
-            <section id="stock-research" class="surface stock-research hidden" aria-labelledby="stock-research-title" tabindex="-1">
+            <section id="stock-commentary" class="stock-commentary card hidden" aria-live="polite">
+                <div class="section-heading"><h2><svg class="icon" aria-hidden="true"><use href="#i-spark"/></svg><span id="commentary-title">个股速读</span></h2><span id="commentary-mode" class="small-badge">分析中</span></div>
+                <div id="commentary-body" class="commentary-body">正在分析行情与近期走势…</div>
+                <div class="commentary-footer"><span id="commentary-meta"></span><span>仅供研究参考</span></div>
+            </section>
+            <section id="stock-steady" class="card steady-panel hidden" aria-labelledby="stock-steady-title">
+                <div class="section-heading">
+                    <h2 id="stock-steady-title">稳健派分析</h2>
+                    <span id="stock-steady-badge" class="small-badge">分析中</span>
+                </div>
+                <p id="stock-steady-status" class="research-status" role="status"></p>
+                <div id="stock-steady-body"></div>
+            </section>
+
+            <section id="stock-research" class="card stock-research hidden" aria-labelledby="stock-research-title" tabindex="-1">
                 <div class="section-heading research-heading">
-                    <div><span class="eyebrow">COMPANY RESEARCH</span><h3 id="stock-research-title">公司研究</h3></div>
+                    <h2 id="stock-research-title">公司研究</h2>
                     <span class="small-badge">公开资料</span>
                 </div>
                 <form id="research-form" class="research-form">
-                    <div class="research-presets" aria-label="历史新闻日期快捷选项">
+                    <div class="research-presets segmented" role="group" aria-label="历史新闻日期范围">
                         <button class="research-chip" type="button" data-research-days="30" aria-pressed="false">近 30 天</button>
                         <button class="research-chip" type="button" data-research-days="90" aria-pressed="true">近 90 天</button>
                         <button class="research-chip" type="button" data-research-days="365" aria-pressed="false">近一年</button>
@@ -345,7 +379,7 @@
                         <button class="search-btn" type="submit">查询</button>
                     </div>
                 </form>
-                <p class="research-help">日期范围筛选新闻与公告；经营数据仅采用截止日前已披露、可取得的财报。</p>
+                <p class="research-help">日期范围用来筛选新闻与公告；经营数据只采用截止日前已披露、可以取得的财报。</p>
                 <div id="research-status" role="status" class="research-status"></div>
                 <div id="research-results" class="hidden">
                     <div id="research-company" class="research-company"></div>
@@ -354,7 +388,7 @@
                     <div class="research-block">
                         <div class="section-heading research-timeline-heading">
                             <h4>历史新闻与公告</h4>
-                            <div class="research-presets" aria-label="资料类型">
+                            <div class="research-presets segmented" role="group" aria-label="资料类型">
                                 <button class="research-chip" type="button" data-research-kind="all" aria-pressed="true">全部</button>
                                 <button class="research-chip" type="button" data-research-kind="media" aria-pressed="false">媒体报道</button>
                                 <button class="research-chip" type="button" data-research-kind="disclosure" aria-pressed="false">公司公告</button>
@@ -367,13 +401,15 @@
                 </div>
             </section>
 
-            <!-- 空状态 -->
+            <!-- 还没选股票时 -->
             <div id="stock-empty" class="empty-state">
-                <div class="empty-icon"><svg class="icon"><use href="#i-chart"/></svg></div>
-                <h2>从一家公司开始研究</h2><p>搜索股票代码或名称，查看行情、走势与短评。</p>
+                <div class="empty-icon"><svg class="icon" aria-hidden="true"><use href="#i-chart"/></svg></div>
+                <h1 class="empty-title">从一家公司开始研究</h1>
+                <p>搜索股票代码或名称，查看行情、走势和公司资料。</p>
                 <div class="search-box stock-empty-search">
+                    <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
                     <input type="text" id="stock-detail-search" class="search-input"
-                           aria-label="搜索个股" placeholder="输入股票代码或名称" autocomplete="off">
+                           aria-label="搜索个股" placeholder="输入股票代码或名称" autocomplete="off" enterkeyhint="search">
                     <div id="stock-detail-suggestions" class="suggestions"></div>
                 </div>
             </div>
@@ -381,17 +417,32 @@
         </div>
 
     </main>
+
+    <!-- 活跃个股 -->
+    <aside class="sidebar card" id="sidebar" aria-labelledby="popular-title">
+        <div class="sidebar-header">
+            <h2 id="popular-title">活跃个股</h2>
+            <span class="sidebar-sub">按成交量排序</span>
+        </div>
+        <div id="popular-stocks" class="popular-stocks">
+            <div class="watchlist-empty">正在加载…</div>
+        </div>
+        <div class="sidebar-footer">
+            <span><span id="popular-stocks-count">0</span> 只</span>
+            <button class="text-btn" id="btn-refresh-popular" type="button">刷新</button>
+        </div>
+    </aside>
 </div>
 
-<!-- ═══════════ 底部大盘指数条 ═══════════ -->
+<!-- 底部指数滚动条 -->
 <div id="bottom-bar" class="bottom-bar">
-    <div id="bottom-index-strip" class="bottom-index-strip">
+    <div id="bottom-index-strip" class="bottom-index-strip" aria-label="指数行情">
         <div class="bottom-index-strip-inner"></div>
     </div>
 </div>
 
 <footer class="footer">
-    <p><span class="footer-brand">股探 / STOCK EXPLORER</span><span>行情：新浪财经 · 东方财富　资讯：新浪财经 · 网络搜索</span><span>仅供参考，不构成投资建议</span></p>
+    <p><span class="footer-brand">股探</span><span>行情来自新浪财经、腾讯财经和东方财富，资讯来自新浪财经和 Google 新闻。</span><span>仅供参考，不构成投资建议。</span></p>
 </footer>
 
 <script defer src="/static/js/main.js"></script>
